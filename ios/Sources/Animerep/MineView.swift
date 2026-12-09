@@ -7,6 +7,12 @@ struct MineView: View {
     @State private var playDownloadItem: DownloadPlayItem?
     /// 影视源地址输入框（个人版）：只存本机 UserDefaults，不进代码、不进 Git。
     @State private var sourceInput = ""
+    /// 哲风壁纸 token 输入框：只存本机 UserDefaults，不进代码、不进 Git。
+    /// 填了轮播才拿 4K 原画质，不填仍用 960x540 预览。
+    @State private var haoTokenInput = ""
+    @FocusState private var haoTokenFocused: Bool
+    /// 进页时只从已保存值加载一次输入框。
+    @State private var haoTokenLoaded = false
     /// 输入框聚焦位：点保存/清除时先收键盘，否则 List 里键盘未收时
     /// 那一下点按可能只用来收键盘、保存动作没触发。
     @FocusState private var sourceFieldFocused: Bool
@@ -115,6 +121,31 @@ struct MineView: View {
                     }
                 }
 
+                // 哲风壁纸 4K：用户自己粘贴哲风账号 token，只存本机
+                // UserDefaults，不上传、不分享、不写进代码。填了首页轮播
+                // 才拿 4K 原画质（站方要验证时 App 在后台自己算题提交，
+                // 通过就继续拿），不填轮播仍用 960x540 预览。
+                // token 在哲风网页登录后的 cookies 里，userData 中的 token。
+                Section("哲风壁纸 4K") {
+                    SecureField("粘贴哲风壁纸 token", text: $haoTokenInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($haoTokenFocused)
+                        .onSubmit { saveHaoToken() }
+                    HStack {
+                        Button("保存") {
+                            saveHaoToken()
+                        }
+                        Spacer()
+                        Button("清除", role: .destructive) {
+                            clearHaoToken()
+                        }
+                    }
+                    Text("不填时轮播用 960x540 预览。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
                 Section {
                     if api.isLoggedIn {
                         // 点“退出登录”就是退出，不弹确认框。
@@ -191,6 +222,10 @@ struct MineView: View {
                     sourceInput = LibreTVSource.configuredBaseURL ?? ""
                     sourceLoaded = true
                 }
+                if !haoTokenLoaded {
+                    haoTokenInput = HaoCarouselSource.savedToken ?? ""
+                    haoTokenLoaded = true
+                }
                 if api.isLoggedIn, api.currentUser == nil {
                     _ = try? await api.userInfo()
                 }
@@ -227,6 +262,24 @@ struct MineView: View {
         sourceFieldFocused = false
         LibreTVSource.clearBaseURL()
         sourceInput = ""
+    }
+
+    /// 保存哲风壁纸 token：空输入即清除；点保存就是保存，不弹提示。
+    private func saveHaoToken() {
+        haoTokenFocused = false
+        let raw = haoTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty {
+            clearHaoToken()
+            return
+        }
+        HaoCarouselSource.saveToken(raw)
+        haoTokenInput = HaoCarouselSource.savedToken ?? raw
+    }
+
+    private func clearHaoToken() {
+        haoTokenFocused = false
+        HaoCarouselSource.clearToken()
+        haoTokenInput = ""
     }
 
     private func avatarView(urlString: String?) -> some View {
