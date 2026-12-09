@@ -575,8 +575,13 @@ struct HomeView: View {
             isLoadingMore = true
         }
         do {
-            let provider = LibreTVProvider(
+            // 旧机上可能还存着 build 15 的 provider="cms"，但用户没配 CMS 源：
+            // CMS 路没源直接抛错，首页三个目录就全空白。没配源时回落到
+            // 默认路（橘子），不让列表全空；配了源仍走 CMS。
+            let storedProvider = LibreTVProvider(
                 rawValue: UserDefaults.standard.string(forKey: "limi.libretv.provider") ?? "juzi") ?? .juzi
+            let provider: LibreTVProvider =
+                (storedProvider == .cms && LibreTVSource.configuredBaseURL == nil) ? .juzi : storedProvider
             let list: [LibreTVVideo]
             if provider == .juzi {
                 // Netflix 不是分类接口里的分类：按关键词“Netflix”搜，

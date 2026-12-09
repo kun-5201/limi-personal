@@ -9,7 +9,12 @@ struct LibreTVSearchView: View {
     /// 界面上不显示选择器，默认走第一条路）。
     @AppStorage("limi.libretv.provider") private var providerRaw = "juzi"
     private var provider: LibreTVProvider {
-        LibreTVProvider(rawValue: providerRaw) ?? .cms
+        let stored = LibreTVProvider(rawValue: providerRaw) ?? .cms
+        // 旧机上可能还存着 build 15 的 provider="cms"，但用户没配 CMS 源：
+        // CMS 路没源时搜索直接静默返回，全空白。没配源时回落到默认路
+        //（橘子），不让搜索全空；配了源仍走 CMS。
+        if stored == .cms, LibreTVSource.configuredBaseURL == nil { return .juzi }
+        return stored
     }
 
     @State private var keyword = ""
