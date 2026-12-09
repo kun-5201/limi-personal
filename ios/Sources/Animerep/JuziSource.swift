@@ -166,6 +166,7 @@ enum JuziSource {
         let keyData = Data(key.utf8)
         guard keyData.count == 32 else { return nil }
         var out = Data(count: data.count + kCCBlockSizeAES128)
+        let outCapacity = out.count
         var outLength = 0
         let status = out.withUnsafeMutableBytes { outPtr in
             data.withUnsafeBytes { dataPtr in
@@ -177,7 +178,7 @@ enum JuziSource {
                         keyPtr.baseAddress, keyData.count,
                         nil,
                         dataPtr.baseAddress, data.count,
-                        outPtr.baseAddress, out.count,
+                        outPtr.baseAddress, outCapacity,
                         &outLength
                     )
                 }
