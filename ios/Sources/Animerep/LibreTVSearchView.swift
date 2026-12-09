@@ -1,11 +1,18 @@
 import SwiftUI
 
-/// 影视搜索页（个人版）：搜用户自己填的 CMS 源，不碰动漫共和国接口。
+/// 影视搜索页（个人版）：搜用户自己填的 CMS 源或橘子 4K（橘汁 TV 私有接口），不碰动漫共和国接口。
 ///
-/// 入口在搜索页分段“影视”里。未填源时只给提示，不请求；
-/// 目录（电影 / 电视剧）与搜索结果都走同一套 CMS 源，
+/// 入口在搜索页分段“影视”里。CMS 源未填时只给提示，不请求；
+/// 橘子不用填地址。目录（电影 / 电视剧）与搜索结果都走同一套源，
 /// 点结果进 LibreTVDetailView 选集、用现有 VLC 播 m3u8。
 struct LibreTVSearchView: View {
+    /// 影视源提供方（本机存着，搜索页与分类页共用同一选择）：
+    /// CMS 源（用户自己填的地址）或橘子 4K（橘汁 TV 私有接口）。
+    @AppStorage("limi.libretv.provider") private var providerRaw = "cms"
+    private var provider: LibreTVProvider {
+        LibreTVProvider(rawValue: providerRaw) ?? .cms
+    }
+
     @State private var keyword = ""
     @State private var results: [LibreTVVideo] = []
     @State private var hasSearched = false
@@ -15,7 +22,9 @@ struct LibreTVSearchView: View {
     @State private var hasMoreResults = true
     @State private var errorMessage: String?
 
-    private var hasSource: Bool { LibreTVSource.configuredBaseURL != nil }
+    private var hasSource: Bool {
+        provider == .juzi || LibreTVSource.configuredBaseURL != nil
+    }
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -24,6 +33,20 @@ struct LibreTVSearchView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // 源选择：CMS 源是用户自己填的地址；橘子 4K 是橘汁 TV 私有接口，
+            // 不用填地址，默认优先自建4K-3（真 4K，HEVC，VLC 软解）。
+            Picker("影视源", selection: $providerRaw) {
+                Text(LibreTVProvider.cms.displayName).tag("cms")
+                Text(LibreTVProvider.juzi.displayName).tag("juzi")
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .padding(.top, 8)
+            .onChange(of: providerRaw) { _ in
+                results = []
+                hasSearched = false
+                errorMessage = nil
+            }
             // 搜索框：与动漫搜索同一套样式（深灰圆角长条 + 放大镜 + 红色搜索字）。
             HStack(spacing: 8) {
                 HStack {
@@ -74,13 +97,30 @@ struct LibreTVSearchView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !hasSearched {
-                // 未搜状态：目录（电影 / 电视剧）+ 画质说明。
+                // 未搜状态：CMS 源显示目录（电影 / 电视剧）；橘子没有
+                // 电影/电视剧分类树，直接搜片名。
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
-                        directorySection
-                        Text("画质不保证 4K，多数源只有 1080P。")
-                            .font(.animerepBody(size: AnimerepTokens.size13))
-                            .foregroundColor(.secondary)
+                        if provider == .juzi {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("橘子源没有电影 / 电视剧分类，直接搜片名。")
+                                    .font(.animerepBody(size: AnimerepTokens.size14))
+                                    .foregroundColor(AnimerepTokens.ink)
+                                Text("默认优先自建4K-3（真 4K，HEVC，VLC 软解），播不了自动换 NN蓝光。")
+                                    .font(.animerepBody(size: AnimerepTokens.size13))
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.horizontal)
+                        } else {
+                            directorySection
+                        }
+                        Text(
+                            provider == .juzi
+                                ? "自建4K-3 是真 4K（HEVC，VLC 软解）；其他线路多为 1080P。"
+                                : "画质不保证 4K，多数源只有 1080P。"
+                        )
+                        .font(.animerepBody(size: AnimerepTokens.size13))
+                        .foregroundColor(.secondary)
                     }
                     .padding(.vertical, 8)
                 }
@@ -169,7 +209,13 @@ struct LibreTVSearchView: View {
         isLoading = true
         errorMessage = nil
         do {
-            let list = try await LibreTVSource.search(keyword: key, page: 1)
+            let list: [LibreTVVideo]
+            if provider == .juzi {
+                let (_, items) = try await JuziSource.search(keyword: key, page: 1)
+                list = items.map { $0.toLibreTVVideo() }
+            } else {
+                list = try await LibreTVSource.search(keyword: key, page: 1)
+            }
             results = list
             searchPage = 1
             // CMS 接口不回总数：某页回空即视为到底。
@@ -187,7 +233,13 @@ struct LibreTVSearchView: View {
         guard !key.isEmpty, hasSource else { return }
         isLoadingMore = true
         do {
-            let list = try await LibreTVSource.search(keyword: key, page: searchPage + 1)
+            let list: [LibreTVVideo]
+            if provider == .juzi {
+                let (_, items) = try await JuziSource.search(keyword: key, page: searchPage + 1)
+                list = items.map { $0.toLibreTVVideo() }
+            } else {
+                list = try await LibreTVSource.search(keyword: key, page: searchPage + 1)
+            }
             if list.isEmpty {
                 hasMoreResults = false
             } else {

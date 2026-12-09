@@ -17,6 +17,32 @@ struct LibreTVDetailView: View {
     @State private var errorMessage: String?
     @State private var selectedPart: String?
 
+    /// 橘子详情（provider == .juzi 时用；CMS 走上面的 detail）。
+    @State private var juziDetail: JuziDetail?
+    /// 橘子手动选线：自动（默认优先自建4K-3，失败换线）或指定某条线先试。
+    @State private var juziLineChoice: JuziLineChoice = .auto
+    @State private var juziResolving = false
+    @State private var juziResolveError: String?
+    /// 当前实际在播的线路（解析成功后显示，如“自建4K-3 · 4K”）。
+    @State private var juziPlayingLine: String?
+
+    private var isJuzi: Bool { video.provider == .juzi }
+    private var juziEpisodes: [Int] { juziDetail?.episodes ?? [] }
+    private var juziEpisodeNames: [String] {
+        juziEpisodes.map { JuziSource.episodeName($0) }
+    }
+    /// 详情页的简介：CMS 用 vod_content；橘子用 intro/brief（带 <p> 标签，先剥掉）。
+    private var detailIntro: String? {
+        if isJuzi {
+            let raw = juziDetail?.intro ?? juziDetail?.brief ?? ""
+            let stripped = raw.replacingOccurrences(
+                of: "<[^>]+>", with: "", options: .regularExpression)
+            let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return detail?.content
+    }
+
     private let bg = AnimerepTokens.darkBackground
     private let card = AnimerepTokens.darkCard
     private let text = AnimerepTokens.darkText
@@ -26,7 +52,7 @@ struct LibreTVDetailView: View {
     private var episodes: [LibreTVEpisode] { detail?.episodes ?? [] }
 
     private var currentPart: String? {
-        selectedPart ?? episodes.first?.name
+        selectedPart ?? (isJuzi ? juziEpisodeNames.first : episodes.first?.name)
     }
 
     init(video: LibreTVVideo) {
@@ -54,8 +80,12 @@ struct LibreTVDetailView: View {
                                 ErrorBanner(message: errorMessage)
                             } else {
                                 titleSection
-                                episodeSection
-                                if let content = detail?.content, !content.isEmpty {
+                                if isJuzi {
+                                    juziEpisodeSection
+                                } else {
+                                    episodeSection
+                                }
+                                if let content = detailIntro, !content.isEmpty {
                                     VStack(alignment: .leading, spacing: 8) {
                                         Text("简介")
                                             .font(.animerepDisplay(size: AnimerepTokens.size20, weight: .semibold))
@@ -131,11 +161,105 @@ struct LibreTVDetailView: View {
                     .font(.animerepBody(size: AnimerepTokens.size14))
                     .foregroundColor(text2)
             }
-            Text("影视源 · 画质不保证 4K，多数源只有 1080P。")
-                .font(.animerepBody(size: AnimerepTokens.size13))
-                .foregroundColor(text2)
+            Text(
+                isJuzi
+                    ? "橘子 4K · 自建4K-3 是真 4K（HEVC，VLC 软解）；播不了自动换线。"
+                    : "影视源 · 画质不保证 4K，多数源只有 1080P。"
+            )
+            .font(.animerepBody(size: AnimerepTokens.size13))
+            .foregroundColor(text2)
         }
         .padding(.horizontal)
+    }
+
+    /// 橘子选集：线路选择 + 选集网格。线路默认自动（优先自建4K-3，
+    /// 失败换 NN蓝光）；手动选线时先试该线路，失败再按默认顺序换线。
+    /// 点集先实时解析（token 有时效，每集现解析），解析成功才起播。
+    private var juziEpisodeSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("选集")
+                    .font(.animerepDisplay(size: AnimerepTokens.size20, weight: .semibold))
+                    .foregroundColor(text)
+                Spacer()
+                Text("\(juziEpisodes.count) 集")
+                    .font(.animerepBody(size: AnimerepTokens.size13))
+                    .foregroundColor(text2)
+            }
+            .padding(.horizontal)
+            Picker("线路", selection: $juziLineChoice) {
+                Text("自动").tag(JuziLineChoice.auto)
+                Text("自建4K-3").tag(JuziLineChoice.line("newxfyun"))
+                Text("NN蓝光").tag(JuziLineChoice.line("vod_1080"))
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            if let juziPlayingLine {
+                Text("正在播：\(juziPlayingLine)")
+                    .font(.animerepBody(size: AnimerepTokens.size13))
+                    .foregroundColor(accent)
+                    .padding(.horizontal)
+            }
+            if juziResolving {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            } else if let juziResolveError {
+                VStack(spacing: 8) {
+                    ErrorBanner(message: juziResolveError)
+                    Button("重试解析") {
+                        playSelected()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal)
+            }
+            if !juziEpisodes.isEmpty {
+                Button {
+                    playSelected()
+                } label: {
+                    HStack {
+                        Image(systemName: "play.fill")
+                        Text(currentPart == nil ? "播放" : "播放 \(currentPart!)")
+                    }
+                    .font(.animerepBody(size: AnimerepTokens.size16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(accent, in: RoundedRectangle(cornerRadius: AnimerepTokens.radius14))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal)
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5),
+                    spacing: 8
+                ) {
+                    ForEach(juziEpisodes, id: \.self) { episode in
+                        let name = JuziSource.episodeName(episode)
+                        let selected = selectedPart == name
+                            || (selectedPart == nil && name == juziEpisodeNames.first)
+                        Button {
+                            selectedPart = name
+                            playSelected()
+                        } label: {
+                            Text(name)
+                                .font(.animerepBody(size: AnimerepTokens.size14, weight: .semibold))
+                                .foregroundColor(selected ? accent : text)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(card, in: RoundedRectangle(cornerRadius: AnimerepTokens.radius10))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AnimerepTokens.radius10)
+                                        .stroke(selected ? accent : Color.clear, lineWidth: 1.5)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
     }
 
     private var episodeSection: some View {
@@ -215,19 +339,68 @@ struct LibreTVDetailView: View {
     private func loadDetail() async {
         isLoading = true
         errorMessage = nil
-        do {
-            detail = try await LibreTVSource.detail(vodId: video.vodId)
-            selectedPart = detail?.episodes.first?.name
-        } catch {
-            errorMessage = error.localizedDescription
+        if isJuzi, let dramaId = Int(video.vodId) {
+            // 橘子详情：走橘子私有接口，不走 CMS。
+            do {
+                let detail = try await JuziSource.detail(dramaId: dramaId)
+                juziDetail = detail
+                selectedPart = detail.episodes.first.map { JuziSource.episodeName($0) }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        } else {
+            do {
+                detail = try await LibreTVSource.detail(vodId: video.vodId)
+                selectedPart = detail?.episodes.first?.name
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
         isLoading = false
     }
 
     /// 点播：在内嵌播放器里播，停留在详情页，不跳页。
     private func playSelected() {
+        if isJuzi {
+            playJuziSelected()
+            return
+        }
         guard let detail, let part = currentPart else { return }
         selectedPart = part
         Task { await playerSession.playDirect(episodes: detail.episodes, part: part) }
+    }
+
+    /// 橘子点播：先实时解析当前集（token 有时效，每集现解析），
+    /// 解析失败自动换线（resolveEpisode 内按线路优先级逐条试）；
+    /// 解析成功后走 VLC 直连播，全屏切集时再实时解析该集。
+    private func playJuziSelected() {
+        guard let detail = juziDetail, let part = currentPart,
+            let episode = JuziSource.episodeNumber(fromName: part)
+        else { return }
+        selectedPart = part
+        juziResolving = true
+        juziResolveError = nil
+        let choice = juziLineChoice
+        Task {
+            let resolved = await JuziSource.resolveEpisode(
+                detail: detail, episode: episode, preferredLine: choice)
+            if let resolved {
+                await MainActor.run {
+                    juziResolving = false
+                    juziPlayingLine = resolved.sourceCN + (resolved.is4K ? " · 4K" : "")
+                }
+                let names = detail.episodes.map { JuziSource.episodeName($0) }
+                await playerSession.playJuzi(episodes: names, part: part) { name in
+                    guard let ep = JuziSource.episodeNumber(fromName: name) else { return nil }
+                    return await JuziSource.resolveEpisode(
+                        detail: detail, episode: ep, preferredLine: choice)?.url
+                }
+            } else {
+                await MainActor.run {
+                    juziResolving = false
+                    juziResolveError = "该集没有可播的线路，换条线路或稍后重试"
+                }
+            }
+        }
     }
 }

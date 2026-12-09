@@ -9,6 +9,12 @@ import SwiftUI
 struct LibreTVCategoryView: View {
     let category: LibreTVCategory
 
+    /// 影视源提供方（与搜索页共用同一选择，存在本机）。
+    @AppStorage("limi.libretv.provider") private var providerRaw = "cms"
+    private var provider: LibreTVProvider {
+        LibreTVProvider(rawValue: providerRaw) ?? .cms
+    }
+
     @State private var items: [LibreTVVideo] = []
     @State private var page = 1
     @State private var hasLoaded = false
@@ -16,7 +22,9 @@ struct LibreTVCategoryView: View {
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
 
-    private var hasSource: Bool { LibreTVSource.configuredBaseURL != nil }
+    private var hasSource: Bool {
+        provider == .juzi || LibreTVSource.configuredBaseURL != nil
+    }
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -25,7 +33,30 @@ struct LibreTVCategoryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !hasSource {
+            // 源选择（与搜索页共用）：橘子没有电影 / 电视剧分类树，
+            // 选橘子时这里只给说明，入口在影视搜索页。
+            Picker("影视源", selection: $providerRaw) {
+                Text(LibreTVProvider.cms.displayName).tag("cms")
+                Text(LibreTVProvider.juzi.displayName).tag("juzi")
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .padding(.top, 8)
+            if provider == .juzi {
+                VStack(spacing: 8) {
+                    Image(systemName: "film")
+                        .font(.largeTitle)
+                        .foregroundColor(.secondary)
+                    Text("橘子源没有\(category.title)分类")
+                        .foregroundColor(.secondary)
+                    Text("橘子没有电影 / 电视剧分类树，去影视搜索页选“橘子 4K”按片名搜；默认优先自建4K-3（真 4K，HEVC，VLC 软解）。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !hasSource {
                 VStack(spacing: 8) {
                     Image(systemName: "film")
                         .font(.largeTitle)
@@ -109,6 +140,8 @@ struct LibreTVCategoryView: View {
     }
 
     private func load(page: Int) async {
+        // 橘子没有分类树，不走 CMS 的分类接口。
+        guard provider == .cms else { return }
         guard hasSource else { return }
         if page == 1 {
             guard !hasLoaded else { return }

@@ -80,6 +80,7 @@ final class PlayerSession: ObservableObject {
     /// 直连点播：episodes 是详情里解析出的（集名，分集直链）。
     func playDirect(episodes: [LibreTVEpisode], part: String) async {
         guard !episodes.isEmpty else { return }
+        juziEpisodeResolver = nil
         group = PlayGroup(
             play: "libretv-direct", play_zh: "影视源",
             single_clarity_display: nil, oid: nil, part: episodes.map(\.name))
@@ -88,6 +89,25 @@ final class PlayerSession: ObservableObject {
             map[episode.name] = episode.url
         }
         directURLsByPart = map
+        isDirectMode = true
+        await loadPart(part)
+    }
+
+    /// 橘子直连点播：分集地址不在 map 里（token 有时效，每集现解析），
+    /// 切集/重播时走 juziEpisodeResolver 实时解析，解析出的地址缓存进 map。
+    /// 与 playDirect 同样走 VLC 直连，不走 /app/video/play、不拉弹幕、
+    /// 不上报服务端历史。4K 是 HEVC 3840x1632，苹果全栈拒收，只靠 VLC 软解
+    ///（和动漫共和国 162 集 4K 同一处理）；不要改成 AVPlayer。
+    var juziEpisodeResolver: ((String) async -> String?)?
+
+    /// 橘子点播：episodes 是全部集名（详情里拿到的集号），part 是当前集。
+    func playJuzi(episodes: [String], part: String, resolver: @escaping (String) async -> String?) async {
+        guard !episodes.isEmpty else { return }
+        juziEpisodeResolver = resolver
+        group = PlayGroup(
+            play: "juzi-4k", play_zh: "橘子 4K",
+            single_clarity_display: nil, oid: nil, part: episodes)
+        directURLsByPart = [:]
         isDirectMode = true
         await loadPart(part)
     }
@@ -117,15 +137,27 @@ final class PlayerSession: ObservableObject {
         danmuEngine.reset()
         do {
             // 直连模式：分集地址就是现成的直链，直接播，不解析、不拉弹幕。
-            if isDirectMode, let directURL = directURLsByPart[part] {
-                let item = ResolvedURL(
-                    url: directURL, name: "默认", type: "hls",
-                    bitrate: nil, width: nil, height: nil)
-                resolved = [item]
-                selectedQuality = item
-                player.load(urlString: directURL, startTime: resumeFrom)
-                isResolving = false
-                return
+            // 橘子模式：map 里没有时走 juziEpisodeResolver 实时解析
+            //（token 有时效，每集现解析）；解析失败留报错，不回落动漫接口。
+            if isDirectMode {
+                var directURL = directURLsByPart[part]
+                if directURL == nil, let resolver = juziEpisodeResolver {
+                    directURL = await resolver(part)
+                    if let url = directURL { directURLsByPart[part] = url }
+                }
+                if let directURL {
+                    let item = ResolvedURL(
+                        url: directURL, name: "默认", type: "hls",
+                        bitrate: nil, width: nil, height: nil)
+                    resolved = [item]
+                    selectedQuality = item
+                    player.load(urlString: directURL, startTime: resumeFrom)
+                    isResolving = false
+                    return
+                }
+                if juziEpisodeResolver != nil {
+                    throw JuziError.noPlayableLine
+                }
             }
             // 离线优先：已下载的本集直接播本地文件。
             if let local = downloads.localFile(vid: video.id, part: part) {

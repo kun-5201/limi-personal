@@ -351,6 +351,20 @@ enum LibreTVSource {
 
 // MARK: - 模型
 
+/// 影视源的提供方：CMS 源（用户自己填的苹果 CMS 地址）或橘子（橘汁 TV 私有接口）。
+/// 详情页据此决定走哪套接口；搜索结果卡与跳转共用同一套 LibreTVVideo。
+enum LibreTVProvider: String, Hashable {
+    case cms
+    case juzi
+
+    var displayName: String {
+        switch self {
+        case .cms: return "CMS 源"
+        case .juzi: return "橘子 4K"
+        }
+    }
+}
+
 /// 影视源搜索/列表里的一部片子（vod_id 是源站的字符串 id）。
 struct LibreTVVideo: Identifiable, Hashable {
     let vodId: String
@@ -360,6 +374,23 @@ struct LibreTVVideo: Identifiable, Hashable {
     let area: String?
     let typeName: String?
     let remarks: String?
+    /// 提供方（默认 CMS，旧调用点不用改；橘子搜索结果填 .juzi）。
+    let provider: LibreTVProvider
+
+    init(
+        vodId: String, name: String, pic: String? = nil, year: String? = nil,
+        area: String? = nil, typeName: String? = nil, remarks: String? = nil,
+        provider: LibreTVProvider = .cms
+    ) {
+        self.vodId = vodId
+        self.name = name
+        self.pic = pic
+        self.year = year
+        self.area = area
+        self.typeName = typeName
+        self.remarks = remarks
+        self.provider = provider
+    }
 
     var id: String { vodId }
 
