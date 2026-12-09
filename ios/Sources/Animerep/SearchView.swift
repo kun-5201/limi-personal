@@ -152,9 +152,6 @@ struct SearchView: View {
             .navigationDestination(for: LibreTVVideo.self) { video in
                 LibreTVDetailView(video: video)
             }
-            .navigationDestination(for: LibreTVCategory.self) { category in
-                LibreTVCategoryView(category: category)
-            }
             .task {
                 loadSearchHistory()
                 await loadHotSearch()

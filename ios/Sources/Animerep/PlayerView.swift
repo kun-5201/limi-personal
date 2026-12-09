@@ -32,8 +32,6 @@ final class PlayerSession: ObservableObject {
     @Published var danmuEnabled = true
     @Published var playbackRate: Double = 1.0
     @Published var videoRatio: PlayerRatio = .auto
-    /// 提示（自动降清晰度、收藏/下载结果），2 秒自清；两个播放器视图共用。
-    @Published var toastMessage: String?
 
     var preferredQualityName: String?
     var failedQualityIds: Set<UUID> = []
@@ -45,7 +43,6 @@ final class PlayerSession: ObservableObject {
     var danmuFetchedUntil = 0
 
     private var reportTimer: Timer?
-    private var toastTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
 
     init(video: Video) {
@@ -184,9 +181,9 @@ final class PlayerSession: ObservableObject {
                     loadGeneration += 1
                     player.load(urlString: directURL, startTime: resumeFrom)
                     isResolving = false
-                    if directSource != nil {
-                        startDirectWatchdog(generation: loadGeneration, part: part)
-                    }
+                    // 直连都启动看门狗：CMS 路 directSource 是 nil，
+                    // 但拉不到流时一样会卡黑屏，一样要换线/报错。
+                    startDirectWatchdog(generation: loadGeneration, part: part)
                     return
                 }
                 if juziEpisodeResolver != nil {
@@ -284,7 +281,9 @@ final class PlayerSession: ObservableObject {
     /// 直连模式没有多清晰度：当前线路记失败，带着已试线路集合重新解析
     /// 下一条换线；全部线路试完才留“没有可播的线路”报错。
     private func handlePlaybackError() {
-        if isDirectMode, juziEpisodeResolver != nil {
+        // 直连模式：有解析器就换线，没解析器（CMS 路）也进
+        // retryDirectLine，由它直接报“没有可播的线路”，不静默。
+        if isDirectMode {
             Task { await retryDirectLine() }
             return
         }
@@ -296,31 +295,43 @@ final class PlayerSession: ObservableObject {
         if preferredQualityName == current.name { preferredQualityName = nil }
         let remaining = resolved.filter { !failedQualityIds.contains($0.id) }
         guard let next = bestQuality(from: remaining) else { return }
-        showToast("当前清晰度无法播放，已切换到\(next.name)")
         Task { await switchQuality(next) }
     }
 
     /// 直连换线：当前线路记失败，删掉本集缓存的死地址，重新解析下一条。
     /// 解析出新线路就直接播并更新“正在播”；没有可播的线路才报错。
+    /// 切集竞态：解析是异步的，回来时先复核集数和 loadGeneration，
+    /// 切集了就丢弃旧集的结果，不盖掉新集、不报错到新集上。
+    /// 没有可换的线路（CMS 路，或失败线路名未知）：直接报错，不静默 return。
     private func retryDirectLine() async {
-        guard isDirectMode, let resolver = juziEpisodeResolver,
-              let failed = juziCurrentSource,
-              !juziFailedSources.contains(failed)
-        else { return }
-        juziFailedSources.insert(failed)
-        directURLsByPart.removeValue(forKey: currentPart)
-        juziResolvedByPart.removeValue(forKey: currentPart)
-        isResolving = true
-        errorMessage = nil
-        guard let next = await resolver(currentPart, juziFailedSources) else {
-            isResolving = false
-            errorMessage = "该集没有可播的线路，换条线路或稍后重试"
+        guard isDirectMode else { return }
+        let part = currentPart
+        let generation = loadGeneration
+        if let resolver = juziEpisodeResolver, let failed = juziCurrentSource,
+           !juziFailedSources.contains(failed) {
+            juziFailedSources.insert(failed)
+            directURLsByPart.removeValue(forKey: currentPart)
+            juziResolvedByPart.removeValue(forKey: currentPart)
+            isResolving = true
+            errorMessage = nil
+            guard let next = await resolver(currentPart, juziFailedSources) else {
+                // 全部试完才报错；切集了就别把旧集的报错盖到新集上。
+                guard currentPart == part, loadGeneration == generation else { return }
+                isResolving = false
+                errorMessage = "该集没有可播的线路，换条线路或稍后重试"
+                return
+            }
+            // 解析回来时集数变了：丢弃旧集的结果，不盖掉新集。
+            guard currentPart == part, loadGeneration == generation else { return }
+            juziCurrentSource = next.source
+            await MainActor.run { self.onDirectLineChanged?(next) }
+            loadDirectURL(next)
             return
         }
-        juziCurrentSource = next.source
-        showToast("当前线路无法播放，已切换线路")
-        await MainActor.run { self.onDirectLineChanged?(next) }
-        loadDirectURL(next)
+        // 没有可换的线路：直接报错，不静默。
+        guard currentPart == part, loadGeneration == generation else { return }
+        isResolving = false
+        errorMessage = "该集没有可播的线路，换条线路或稍后重试"
     }
 
     /// 直连换线后直接播新地址（不走 loadPart，不清失败集合）。
@@ -339,18 +350,22 @@ final class PlayerSession: ObservableObject {
         startDirectWatchdog(generation: loadGeneration, part: currentPart)
     }
 
-    /// 直连看门狗：load 后 10 秒还没进播放、时长一直是 0、不在缓冲，
+    /// 直连看门狗：load 后 10 秒还没进播放、进度一直是 0，
     /// 就当这条线路播不了，触发一次换线。只认最新一次 load，
     /// 集数变了或已经在播就不触发。
+    /// 注意：卡缓冲时 isBuffering 一直是 true，所以看门狗不能要求
+    /// !isBuffering——原来那个条件让卡缓冲的死线路永远不触发，永久黑屏。
+    /// 进度用 currentTime 而不用 duration：死线路的 duration 常常也是 0，
+    /// currentTime == 0 才是“根本没播起来”的准确判断；CMS 路也一样。
     private func startDirectWatchdog(generation: Int, part: String) {
         Task {
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             await MainActor.run { [weak self] in
                 guard let self, self.loadGeneration == generation,
                       self.currentPart == part,
-                      self.isDirectMode, self.juziEpisodeResolver != nil,
-                      !self.player.isPlaying, !self.player.isBuffering,
-                      self.player.progress.duration == 0,
+                      self.isDirectMode,
+                      !self.player.isPlaying,
+                      self.player.currentTime == 0,
                       self.errorMessage == nil, self.player.errorMessage == nil
                 else { return }
                 Task { await self.retryDirectLine() }
@@ -434,16 +449,6 @@ final class PlayerSession: ObservableObject {
         player.pause()
     }
 
-    func showToast(_ message: String) {
-        toastMessage = message
-        toastTask?.cancel()
-        toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if !Task.isCancelled {
-                await MainActor.run { self?.toastMessage = nil }
-            }
-        }
-    }
 }
 
 /// 播放器呈现层（MobileVLCKit，v1.0.4 起；v1.0.8 改成原版全屏做法）。
@@ -637,7 +642,6 @@ struct PlayerView: View {
                 }
                 Button("复制标题") {
                     UIPasteboard.general.string = "\(session.video.name) - \(session.currentPart)"
-                    session.showToast("已复制标题")
                 }
                 Button("取消", role: .cancel) {}
             }
@@ -683,20 +687,6 @@ struct PlayerView: View {
                 landscapeControls
             } else {
                 portraitControls
-            }
-            // 提示 toast：画面底部（全屏时留出底部控制条的高度），不挡手势。
-            if let toast = session.toastMessage {
-                VStack {
-                    Spacer()
-                    Text(toast)
-                        .font(.animerepBody(size: AnimerepTokens.size14))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(Color.black.opacity(0.8), in: Capsule())
-                        .padding(.bottom, isLandscape ? 96 : 24)
-                }
-                .allowsHitTesting(false)
             }
             // 横滑 seek 提示：拖动时居中显示目标时间 + 变化量，松手才 seek；
             // 不挡手势。
@@ -1327,35 +1317,30 @@ struct PlayerView: View {
 
     // MARK: - 更多（收藏 / 下载）
 
-    /// 更多 → 收藏：未登录先弹登录；成功显示服务端原样 message。
+    /// 更多 → 收藏：未登录先弹登录；成功/失败都不给提示（收藏态按服务端刷新）。
     private func toggleCollect() async {
         guard api.isLoggedIn else {
             showLogin = true
             return
         }
         do {
-            let message = try await api.toggleCollect(vid: session.video.id)
-            session.showToast(message)
+            _ = try await api.toggleCollect(vid: session.video.id)
         } catch {
-            session.showToast(error.localizedDescription)
         }
     }
 
-    /// 更多 → 下载本集：用已解析出的直链；已下载提示，已是流媒体如实提示。
+    /// 更多 → 下载本集：用已解析出的直链；已下载、流媒体不支持下载时直接返回，不给提示。
     private func downloadCurrentPart() async {
         guard let item = session.selectedQuality else { return }
         if downloads.isDownloaded(vid: session.video.id, part: session.currentPart) {
-            session.showToast("本集已下载")
             return
         }
         guard item.type == "mp4", let url = URL(string: item.url) else {
-            session.showToast("该清晰度为流媒体，暂不支持离线下载")
             return
         }
         downloads.download(
             video: session.video, part: session.currentPart, play: session.group?.play ?? "",
             quality: item.name, url: url)
-        session.showToast("开始下载")
     }
 }
 

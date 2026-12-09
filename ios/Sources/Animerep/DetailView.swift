@@ -63,8 +63,6 @@ struct DetailView: View {
     @State private var showLogin = false
     @State private var showShare = false
     @State private var danmuText = ""
-    @State private var toast: String?
-    @State private var toastTask: Task<Void, Never>?
     @State private var isCollecting = false
 
     private let bg = AnimerepTokens.darkBackground
@@ -142,16 +140,6 @@ struct DetailView: View {
                 )
                 .ignoresSafeArea()
                 .zIndex(isPlayerFullscreen ? 100 : 0)
-                if let toast {
-                    Text(toast)
-                        .font(.animerepBody(size: AnimerepTokens.size14))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(Color.black.opacity(0.8), in: Capsule())
-                        .padding(.bottom, 72)
-                        .zIndex(200)
-                }
             }
         }
         .preferredColorScheme(.dark)
@@ -200,9 +188,6 @@ struct DetailView: View {
         }
         .sheet(isPresented: $showShare) {
             ShareSheet(activityItems: ["\(video.name) - 动漫共和国"])
-        }
-        .onChange(of: downloads.lastError) { error in
-            if let error { showToast(error) }
         }
     }
 
@@ -689,14 +674,12 @@ struct DetailView: View {
         }
         isCollecting = true
         do {
-            let message = try await api.toggleCollect(vid: video.id)
-            showToast(message)
+            _ = try await api.toggleCollect(vid: video.id)
             // 重新拉详情，拿服务端真实的 iscollect 状态。
             if let data = try? await api.videoDetail(id: video.id) {
                 detail = data
             }
         } catch {
-            showToast(error.localizedDescription)
         }
         isCollecting = false
     }
@@ -710,7 +693,6 @@ struct DetailView: View {
         do {
             let sources = try await api.playSource(vid: video.id, play: group.play, part: part)
             guard let source = sources.first else {
-                showToast("查询无果")
                 return
             }
             let urls = try await PlayResolver.resolve(source: source)
@@ -718,12 +700,10 @@ struct DetailView: View {
             guard let target = urls.first(where: { $0.type == "mp4" }),
                 let url = URL(string: target.url)
             else {
-                showToast("该清晰度为流媒体，暂不支持离线下载")
                 return
             }
             downloads.download(video: video, part: part, play: group.play, quality: target.name, url: url)
         } catch {
-            showToast(error.localizedDescription)
         }
     }
 
@@ -743,7 +723,6 @@ struct DetailView: View {
             if page == 1 {
                 comments = []
             }
-            showToast(error.localizedDescription)
         }
         commentsLoading = false
     }
@@ -760,23 +739,10 @@ struct DetailView: View {
             // 内嵌播时用当前播放位置（没播时为 0）。
             let timePoint = playerSession.player.isPlaying
                 ? Int(playerSession.player.currentTime) : 0
-            let message = try await api.sendDanmu(
+            _ = try await api.sendDanmu(
                 vid: video.id, play: group.play, part: part, content: content, timePoint: timePoint)
             danmuText = ""
-            showToast(message)
         } catch {
-            showToast(error.localizedDescription)
-        }
-    }
-
-    private func showToast(_ message: String) {
-        toast = message
-        toastTask?.cancel()
-        toastTask = Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if !Task.isCancelled {
-                toast = nil
-            }
         }
     }
 }

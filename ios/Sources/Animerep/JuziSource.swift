@@ -742,6 +742,19 @@ enum JuziSource {
         return (Array(collected.prefix(want)), page)
     }
 
+    /// Netflix 目录：没有分类字段可过滤（电影=20、电视剧=21 里没有 Netflix），
+    /// 按关键词 “Netflix”搜，电影和电视剧都在里面。实测 total 33：
+    /// 怪奇物语、王国、纸牌屋、赛博朋克边缘跑手等都在；但源站自己的标签
+    /// 不全（比如鱿鱼游戏就没有 Netflix 标签），搜不到的只能按片名搜，
+    /// 这里不编假数据、不写死片单。
+    /// 返回（本页条目，有没有下一页）：搜索接口 pagesize 是 24。
+    static func netflixVideos(page: Int) async throws -> (items: [JuziVideo], hasMore: Bool) {
+        let (total, items) = try await search(keyword: "Netflix", page: max(1, page))
+        var seen = Set<Int>()
+        let unique = items.filter { seen.insert($0.dramaId).inserted }
+        return (unique, page * 24 < total)
+    }
+
     // MARK: - 详情
 
     /// 详情：query = id=剧集 id。响应约 300KB，服务端有时中途断连，

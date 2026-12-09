@@ -17,7 +17,6 @@ struct HistoryView: View {
     @State private var page = 1
     @State private var isLoading = false
     @State private var errorMessage: String?
-    @State private var showClearConfirm = false
     @State private var showLogin = false
     // v1.0.4：行点按进详情页用 NavigationPath 编程式导航——
     // navigationDestination(item:) 要 iOS 17+，本 App 最低 16.2，
@@ -39,20 +38,13 @@ struct HistoryView: View {
             .navigationTitle("观看历史")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
+                    // 点“清空”就是清空，不弹确认框。
                     if api.isLoggedIn, !serverItems.isEmpty {
-                        Button("清空") { showClearConfirm = true }
+                        Button("清空") { Task { await clearAll() } }
                     } else if !api.isLoggedIn, !localItems.isEmpty {
-                        Button("清空") { showClearConfirm = true }
+                        Button("清空") { Task { await clearAll() } }
                     }
                 }
-            }
-            .confirmationDialog(
-                "清空观看历史？", isPresented: $showClearConfirm, titleVisibility: .visible
-            ) {
-                Button("清空", role: .destructive) {
-                    Task { await clearAll() }
-                }
-                Button("取消", role: .cancel) {}
             }
             .sheet(isPresented: $showLogin) {
                 LoginView()

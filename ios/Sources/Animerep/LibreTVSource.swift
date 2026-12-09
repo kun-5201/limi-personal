@@ -28,10 +28,12 @@ enum LibreTVSource {
 
     // MARK: - 本机源地址（用户自己填）
 
-    /// 归一化源地址：去空白、去尾部空查询/锚点与斜杠；必须是 http(s) 地址，
-    /// 否则返回 nil（保存时提示用户重填，不静默存错地址）。
+    /// 归一化源地址：先从粘贴文本里提取第一个 http(s) 地址（用户可能
+    /// 从聊天记录里连同反引号、引号、空格、换行一起复制进来），再去空白、
+    /// 去尾部空查询/锚点与斜杠；必须是 http(s) 地址，否则返回 nil（不存）。
     static func normalizeBaseURL(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = extractFirstURL(raw) ?? raw
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains(" ") else { return nil }
         let stripped = trimmed
             .replacingOccurrences(of: "[?#]+$", with: "", options: .regularExpression)
@@ -40,6 +42,16 @@ enum LibreTVSource {
             let url = URL(string: stripped), url.host != nil
         else { return nil }
         return stripped
+    }
+
+    /// 从一段文本里提取第一个 http(s) 地址；提不到返回 nil。
+    /// 反引号、引号、括号、中文标点都不会被算进地址里。
+    private static func extractFirstURL(_ text: String) -> String? {
+        guard
+            let range = text.range(
+                of: #"https?://[^\s"'<>`\)\]。、，,;]+"#, options: .regularExpression)
+        else { return nil }
+        return String(text[range])
     }
 
     /// 用户已填的源地址（归一化后）；没填返回 nil。
@@ -207,7 +219,11 @@ enum LibreTVSource {
     /// 某分类的列表（首页目录与影视目录共用）：
     /// 先走分类树 → type_id → videolist&t=；树里没有该分类时，
     /// 兜底拉不筛选列表、按 type_name 分。
+    /// Netflix 没有分类树：按关键词 “Netflix”搜，电影和电视剧都在里面。
     static func categoryVideos(for category: LibreTVCategory, page: Int = 1) async throws -> [LibreTVVideo] {
+        if category == .netflix {
+            return try await search(keyword: "Netflix", page: page)
+        }
         let base = try requireBaseURL()
         _ = base
         if let categories = try? await categories(), !categories.isEmpty {
@@ -440,11 +456,14 @@ struct LibreTVSourceCategory {
     let parentId: String?
 }
 
-/// 目录里的两个新增入口：电影 / 电视剧。
-/// 只用这两个中文名；原有动漫频道（日漫、国漫等）不在这里，全保留在首页。
+/// 首页目录里的新增入口：电影 / 电视剧 / Netflix。
+/// Netflix 不是分类接口里的分类（电影=20、电视剧=21），它是按关键词
+/// “Netflix”搜出来的片子，电影和电视剧都在里面；原有动漫频道
+/// （日漫、国漫等）不在这里，全保留在首页。
 enum LibreTVCategory: String, Hashable, CaseIterable, Identifiable {
     case movie
     case tv
+    case netflix
 
     var id: String { rawValue }
 
@@ -452,6 +471,7 @@ enum LibreTVCategory: String, Hashable, CaseIterable, Identifiable {
         switch self {
         case .movie: return "电影"
         case .tv: return "电视剧"
+        case .netflix: return "Netflix"
         }
     }
 }

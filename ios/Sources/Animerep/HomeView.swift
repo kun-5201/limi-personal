@@ -3,8 +3,10 @@ import SwiftUI
 /// 首页：按用户发的 4 张原版截图改版，设计语言按 lizikun 的 token 来
 /// （纸面底、墨色字、lizikun 字号/圆角级数；频道选中态粉色液态玻璃按用户 10:50 定）。
 /// 顶部大标题是页面内容的第一行（不是导航标题），标题文字是“limi”。
-/// 轮播是用户给的 4 个内置 HEVC 视频（静音自动循环播），不再用 /app/banners/ 的图；
-/// 点按视频进 App 正常播放器播（有返回按钮，能回首页）。
+/// 轮播是哲风壁纸的宽屏动态壁纸（HaoCarouselSource 拉流，不再用 /app/banners/ 的图；
+/// 内置的 4 个 HEVC 视频只作拉不到时的兜底）：静音自动循环播，一次只显示一个，
+/// 30 秒自动切下一个（4 个循环），左右滑也能手动切；打开 App 换一批，
+/// 在 App 里每 5 分钟再换一批；点按视频进 App 正常播放器播（有返回按钮，能回首页）。
 /// v1.0.3：默认频道是“推荐”（原版默认推荐页：轮播 + 推荐·日漫 / 推荐·国漫分区，
 /// 数据走真实 /app/video/list，按频道 + weight 权重取；没有专用推荐接口，
 /// 分区来源见 loadRecommended）；每个分区标题行右侧常驻“查看更多”，点按进
@@ -27,19 +29,25 @@ struct HomeView: View {
     @State private var videos: [Video] = []
     @State private var total = 0
     @State private var page = 1
-    @State private var selectedChannel: Int?
     @State private var isRecommended = true
     @State private var recommendedSections: [RecommendedSection] = []
     @State private var isLoading = false
     @State private var isLoadingMore = false
-    @State private var errorMessage: String?
     @State private var carouselSelection = 0
-    @State private var fullscreenVideo: FullscreenCarouselItem?
+    /// 轮播 30 秒自动切换：每 30 秒切到下一个，4 个循环；左右滑手动切
+    /// 也会重计 30 秒（每个视频都播满 30 秒再切）。
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isHomeVisible = false
+    @State private var carouselTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
+    /// 轮播换批：打开 App 换一次、在 App 里每 5 分钟再换一次。
+    /// carouselBatchLoaded 只拦“打开就换”的那一次（切页回来不重换）。
+    @State private var carouselBatchLoaded = false
+    @State private var batchTimer = Timer.publish(every: 300, on: .main, in: .common).autoconnect()
     @State private var showAllVideos = false
     @State private var allVideosChannel: Channel?
-    // 目录新增入口（影视源个人版）：电影 / 电视剧。走影视源接口，
-    // 不占用动漫频道的 selectedChannel，不动原有频道逻辑与推荐分区。
-    // 点按后在首页直接切到该分类的列表（和点动漫频道一样），不跳新页。
+    // 目录新增入口（影视源个人版）：Netflix / 电影 / 电视剧。走影视源接口，
+    // 不动原有动漫列表逻辑与推荐分区。点按后在首页直接切到该分类的列表
+    //（和点动漫目录一样），不跳新页。
     @State private var libreTVCategorySelected: LibreTVCategory?
     @State private var libreTVItems: [LibreTVVideo] = []
     @State private var libreTVPage = 1
@@ -48,7 +56,10 @@ struct HomeView: View {
     @State private var showStickyTopBar = false
 
     private let pageSize = 20
+    /// 列表网格：每行 4 个卡片（推荐分区、动漫、Netflix、电影、电视剧都用这套）。
     private let columns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12),
         GridItem(.flexible(), spacing: 12),
         GridItem(.flexible(), spacing: 12),
     ]
@@ -176,25 +187,43 @@ struct HomeView: View {
                         AllVideosView(channel: allVideosChannel, allChannels: channels)
                     }
                     .refreshable { await reload() }
-                    .task { await initialLoad() }
-                    .onAppear { carousel.play(index: carouselSelection) }
-                    .onDisappear { carousel.pauseAll() }
+                    .task {
+                        await initialLoad()
+                        await refreshCarouselBatchIfNeeded()
+                    }
+                    .onAppear {
+                        isHomeVisible = true
+                        carousel.play(index: carouselSelection)
+                    }
+                    .onDisappear {
+                        isHomeVisible = false
+                        carousel.pauseAll()
+                    }
                     .onChange(of: carouselSelection) { newValue in
                         carousel.play(index: newValue)
+                        // 手动滑或自动切都重计 30 秒：切完的视频播满 30 秒再切下一个。
+                        restartCarouselTimer()
                     }
-                    .fullScreenCover(item: $fullscreenVideo) { item in
-                        CarouselPlayView(url: item.url, startTime: item.startTime)
+                    .onReceive(carouselTimer) { _ in
+                        // 只在首页可见、App 在前台时自动切；切到详情页、
+                        // 别的 tab 或回后台都不切，回来才继续。
+                        guard isHomeVisible, scenePhase == .active,
+                              !carousel.players.isEmpty else { return }
+                        carouselSelection = (carouselSelection + 1) % carousel.players.count
+                    }
+                    .onReceive(batchTimer) { _ in
+                        // 在 App 里每 5 分钟换一批轮播视频：只在首页可见、
+                        // App 在前台时换；切到别的 tab 或回后台时不换。
+                        guard isHomeVisible, scenePhase == .active,
+                              carouselBatchLoaded else { return }
+                        Task { await refreshCarouselBatch() }
                     }
                     .overlay {
                         if isLoading, videos.isEmpty, !isRecommended {
                             ProgressView()
                         }
                     }
-                    .alert("提示", isPresented: .constant(errorMessage != nil)) {
-                        Button("好", role: .cancel) { errorMessage = nil }
-                    } message: {
-                        Text(errorMessage ?? "")
-                    }
+                    // 加载失败不弹提示：列表留空或留旧内容，下拉可重试。
                     // 上滑后常驻顶栏：品牌 limi（只改首页顶栏行为，App 图标名与
                     // bundle 显示名不动）。
                     if showStickyTopBar {
@@ -269,17 +298,13 @@ struct HomeView: View {
     }
 
     /// 视频轮播：16:9 圆角卡片 + 底部居中小圆点；只放视频画面，不加标题。
-    /// 点按进正常播放器播（有返回按钮），不再是直接全屏播、没法返回。
+    /// 一次只显示一个视频（4 个循环，左右滑手动切，30 秒自动切一个）。
+    /// 只显示，不点按进入：点它不要进详情、不要播视频、不要跳转
+    ///（用户定；之前“点不进去”不是 bug，就是不要进去）。
     private var videoCarousel: some View {
         TabView(selection: $carouselSelection) {
             ForEach(carousel.players.indices, id: \.self) { index in
                 CarouselVideoLayer(player: carousel.players[index])
-                    .onTapGesture {
-                        if let url = carousel.url(index: index) {
-                            fullscreenVideo = FullscreenCarouselItem(
-                                url: url, startTime: carousel.currentTime(index: index))
-                        }
-                    }
                     .tag(index)
             }
         }
@@ -289,14 +314,16 @@ struct HomeView: View {
         .padding(.horizontal)
     }
 
+    /// 首页只留 5 个目录，按这个顺序：推荐、动漫、Netflix、电影、电视剧。
+    /// 原来的全部、日漫、国漫、剧场、美漫、特摄、动态漫、少儿、猜你想看
+    /// 这些频道入口全删了；推荐分区本身保留（里面有国漫内容，是对的）。
     private var channelChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                // “推荐”是默认频道（原版默认推荐页）。
+                // “推荐”是默认目录（原来首页的推荐分区，按观看量排）。
                 Button {
                     guard !isRecommended else { return }
                     isRecommended = true
-                    selectedChannel = nil
                     libreTVCategorySelected = nil
                     Task { await loadRecommendedIfNeeded() }
                 } label: {
@@ -308,84 +335,43 @@ struct HomeView: View {
                         .glassChipTinted(isRecommended ? AnimerepTokens.channelSelected : Color.black)
                 }
                 .buttonStyle(.plain)
-                channelChip(id: nil, name: "全部")
-                // 国漫（id 21）及之前的动漫频道。
-                ForEach(Array(channels.prefix(channelsBeforeGuomanEnd))) { channel in
-                    channelChip(id: channel.id, name: channel.name)
-                }
-                // 电影 / 电视剧：放在国漫后面，点按和动漫频道一样，
-                // 在首页直接切到该分类的列表，不跳新页。
-                ForEach(LibreTVCategory.allCases) { category in
+                // “动漫”：全部动漫的列表（不过滤频道），和推荐同一套网格。
+                animeChip
+                // Netflix、电影、电视剧：点按在首页直接切到该分类的列表，不跳新页。
+                ForEach([LibreTVCategory.netflix, .movie, .tv]) { category in
                     libreTVChip(category: category)
                 }
-                // 国漫之后的动漫频道。
-                ForEach(Array(channels.dropFirst(channelsBeforeGuomanEnd))) { channel in
-                    channelChip(id: channel.id, name: channel.name)
-                }
-                // “全部视频”筛选页入口：带当前选中的频道进去（未选即全部频道）。
-                Button {
-                    allVideosChannel = selectedChannel.flatMap { id in
-                        channels.first { $0.id == id }
-                    }
-                    showAllVideos = true
-                } label: {
-                    HStack(spacing: 2) {
-                        Text("全部视频")
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .font(.animerepBody(size: AnimerepTokens.size16, weight: .semibold))
-                    .foregroundColor(AnimerepTokens.accent)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .glassPill()
-                }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal)
         }
     }
 
-    /// 电影 / 电视剧两个入口插在国漫后面：取国漫（id 21）在频道列表里的
-    /// 位置 + 1；接口没给国漫时退回前 3 个频道后面。
-    private var channelsBeforeGuomanEnd: Int {
-        if let index = channels.firstIndex(where: { $0.id == 21 }) {
-            return index + 1
-        }
-        return min(3, channels.count)
-    }
-
-    private func channelChip(id: Int?, name: String) -> some View {
-        let selected = !isRecommended && selectedChannel == id
-            && libreTVCategorySelected == nil
+    /// “动漫”目录：选中态是不推荐、且没选影视分类；点按切到全部动漫列表。
+    private var animeChip: some View {
+        let selected = !isRecommended && libreTVCategorySelected == nil
         return Button {
             guard !selected else { return }
             isRecommended = false
-            selectedChannel = id
             libreTVCategorySelected = nil
             Task { await reload() }
         } label: {
-            Text(name)
+            Text("动漫")
                 .font(.animerepBody(size: AnimerepTokens.size16, weight: selected ? .semibold : .regular))
-                // v1.0.1 bug 修：未选中是黑色药丸底，文字原来是深灰（white 0.35），
-                // 黑底黑字看不清；改成白 70%，不用点也看得清。选中是粉色玻璃 + 白字。
                 .foregroundColor(selected ? .white : Color.white.opacity(0.7))
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                // 玻璃是效果层：选中粉色玻璃、未选黑底，只加玻璃质感。
                 .glassChipTinted(selected ? AnimerepTokens.channelSelected : Color.black)
         }
         .buttonStyle(.plain)
     }
 
-    /// 电影 / 电视剧入口（和动漫频道同一个样式与选中态）：
+    /// 影视目录入口（和动漫目录同一个样式与选中态）：
     /// 点按在首页直接切到该分类的列表，不跳新页。
     private func libreTVChip(category: LibreTVCategory) -> some View {
         let selected = !isRecommended && libreTVCategorySelected == category
         return Button {
             guard !selected else { return }
             isRecommended = false
-            selectedChannel = nil
             libreTVCategorySelected = category
             Task { await loadLibreTV(page: 1) }
         } label: {
@@ -399,8 +385,8 @@ struct HomeView: View {
         .buttonStyle(.plain)
     }
 
-    /// 推荐分区：标题行 + 横向滑动卡片行；右侧“查看更多”常驻可见，
-    /// 点按进全部视频筛选页（带该分区的频道筛选）。
+    /// 推荐分区：标题行 + 每行 4 个卡片的网格（和动漫/影视列表同一套列数）；
+    /// 右侧“查看更多”常驻可见，点按进全部视频筛选页（带该分区的频道筛选）。
     private func recommendSection(title: String, videos: [Video], channel: Channel?) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -428,18 +414,15 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(videos) { video in
-                            NavigationLink(value: video) {
-                                VideoCard(video: video)
-                                    .frame(width: 120)
-                            }
-                            .buttonStyle(.plain)
+                LazyVGrid(columns: columns, spacing: 16) {
+                    ForEach(videos) { video in
+                        NavigationLink(value: video) {
+                            VideoCard(video: video)
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal)
                 }
+                .padding(.horizontal)
             }
         }
     }
@@ -462,15 +445,46 @@ struct HomeView: View {
         }
     }
 
-    /// 推荐分区数据：没有专用推荐接口，用真实列表接口按频道 + weight 权重拼。
-    /// 分区来源是 /app/channel/ 返回的全部顶级频道（顺序和名字都按接口来，
-    /// 实测 8 个：日漫 20、国漫 21、剧场 22、美漫 23、特摄 25、少儿 32、
-    /// 动态漫 26、猜你想看 27），每个频道取 weight 前 10 条；单个分区拉失败
-    /// 或没数据就跳过，不拖垮整页；接口取不到频道时只保留原来写死的
-    /// 20 日漫 / 21 国漫兜底。weight 是首页列表的默认排序。
+    /// 轮播计时重计：旧计时器停掉，重新发一个 30 秒的；切到下一个视频
+    /// 后从 0 开始数 30 秒再切。
+    private func restartCarouselTimer() {
+        carouselTimer.upstream.connect().cancel()
+        carouselTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
+    }
+
+    /// 打开 App 换一批轮播视频：只换一次（切页回来不重换，每 5 分钟
+    /// 的换批走 batchTimer）。拉到新的一批就从第 1 个开始播，30 秒
+    /// 计时重计；拉不到（没网、站方格式变了）就留着内置视频，不报错、不给提示。
+    private func refreshCarouselBatchIfNeeded() async {
+        guard !carouselBatchLoaded else { return }
+        carouselBatchLoaded = true
+        await refreshCarouselBatch()
+    }
+
+    /// 换一批轮播视频：随机一页哲风壁纸宽屏动态里的 4 条。
+    private func refreshCarouselBatch() async {
+        do {
+            let urls = try await HaoCarouselSource.fetchBatch()
+            await MainActor.run {
+                carousel.load(urls: urls)
+                carouselSelection = 0
+                carousel.play(index: 0)
+                restartCarouselTimer()
+            }
+        } catch {
+            // 拉不到就留着当前这批（首次是内置视频），不报错、不给提示。
+        }
+    }
+
+    /// 推荐分区数据：没有专用推荐接口，用真实列表接口按频道拼，
+    /// 按观看量（hits）排，不按默认 weight 顺序。
+    /// 分区来源是 /app/channel/ 返回的全部顶级频道（实测 8 个：日漫 20、
+    /// 国漫 21、剧场 22、美漫 23、特摄 25、少儿 32、动态漫 26、猜你想看 27），
+    /// 每个频道取 hits 前 10 条；单个分区拉失败或没数据就跳过，不拖垮整页；
+    /// 接口取不到频道时只保留原来写死的 20 日漫 / 21 国漫兜底。
+    /// 分区之间也按观看量排：头条观看量最高的分区在最前面。
     private func loadRecommended() async {
         isLoading = true
-        errorMessage = nil
         let sectionChannels: [Channel] =
             channels.isEmpty
             ? [
@@ -482,7 +496,7 @@ struct HomeView: View {
                 group.addTask {
                     do {
                         let data = try await self.api.videoList(
-                            channel: channel.id, sort: "weight", limit: 10, page: 1)
+                            channel: channel.id, sort: "hits", limit: 10, page: 1)
                         return data.items.isEmpty
                             ? nil : RecommendedSection(channel: channel, videos: data.items)
                     } catch {
@@ -496,12 +510,13 @@ struct HomeView: View {
             }
             return sections
         }
-        // TaskGroup 完成顺序不定，按接口频道顺序排回。
-        let order = Dictionary(
-            uniqueKeysWithValues: sectionChannels.enumerated().map { ($0.element.id, $0.offset) })
-        recommendedSections = loaded.sorted { (order[$0.channel.id] ?? 0) < (order[$1.channel.id] ?? 0) }
+        // TaskGroup 完成顺序不定；分区按头条观看量从高到低排，观看量
+        // 最高的分区在最前面（没 hits 的按 0 算，排后面）。
+        recommendedSections = loaded.sorted {
+            ($0.videos.compactMap(\.hits).max() ?? 0)
+                > ($1.videos.compactMap(\.hits).max() ?? 0)
+        }
         if recommendedSections.isEmpty {
-            errorMessage = "推荐加载失败，请下拉重试"
         }
         isLoading = false
     }
@@ -516,14 +531,13 @@ struct HomeView: View {
             return
         }
         isLoading = true
-        errorMessage = nil
         page = 1
         do {
-            let data = try await api.videoList(channel: selectedChannel, limit: pageSize, page: 1)
+            // “动漫”目录：全部动漫的列表，不过滤频道。
+            let data = try await api.videoList(channel: nil, limit: pageSize, page: 1)
             videos = data.items
             total = data.total
         } catch {
-            errorMessage = error.localizedDescription
         }
         isLoading = false
     }
@@ -537,12 +551,11 @@ struct HomeView: View {
         isLoadingMore = true
         do {
             let next = page + 1
-            let data = try await api.videoList(channel: selectedChannel, limit: pageSize, page: next)
+            let data = try await api.videoList(channel: nil, limit: pageSize, page: next)
             page = next
             videos.append(contentsOf: data.items)
             total = data.total
         } catch {
-            errorMessage = error.localizedDescription
         }
         isLoading = false
     }
@@ -561,16 +574,27 @@ struct HomeView: View {
             guard libreTVHasMore, !isLoading, !isLoadingMore else { return }
             isLoadingMore = true
         }
-        errorMessage = nil
         do {
             let provider = LibreTVProvider(
                 rawValue: UserDefaults.standard.string(forKey: "limi.libretv.provider") ?? "juzi") ?? .juzi
             let list: [LibreTVVideo]
             if provider == .juzi {
-                let (found, next) = try await JuziSource.categoryVideos(
-                    for: category, startingAt: page == 1 ? 1 : libreTVServerPage)
-                libreTVServerPage = next
-                list = found.map { $0.toLibreTVVideo() }
+                // Netflix 不是分类接口里的分类：按关键词“Netflix”搜，
+                // 电影和电视剧都在里面（JuziSource.netflixVideos，
+                // 返回（本页条目，有没有下一页）；libreTVServerPage
+                // 在这里就是下一页的搜索页码）。
+                if category == .netflix {
+                    let result = try await JuziSource.netflixVideos(
+                        page: page == 1 ? 1 : libreTVServerPage)
+                    list = result.items.map { $0.toLibreTVVideo() }
+                    libreTVHasMore = result.hasMore
+                    if result.hasMore { libreTVServerPage += 1 }
+                } else {
+                    let (found, next) = try await JuziSource.categoryVideos(
+                        for: category, startingAt: page == 1 ? 1 : libreTVServerPage)
+                    libreTVServerPage = next
+                    list = found.map { $0.toLibreTVVideo() }
+                }
             } else {
                 guard LibreTVSource.configuredBaseURL != nil else {
                     throw LibreTVError.noSourceConfigured
@@ -586,14 +610,13 @@ struct HomeView: View {
             if list.isEmpty { libreTVHasMore = false }
             libreTVPage = page
         } catch {
-            errorMessage = error.localizedDescription
         }
         isLoading = false
         isLoadingMore = false
     }
 }
 
-/// 推荐页的一个分区：一个顶级频道 + 它的 weight 前 10 条。
+/// 推荐页的一个分区：一个顶级频道 + 它的 hits 前 10 条。
 private struct RecommendedSection: Identifiable {
     let channel: Channel
     let videos: [Video]

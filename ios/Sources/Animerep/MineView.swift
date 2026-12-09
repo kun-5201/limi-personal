@@ -4,11 +4,14 @@ struct MineView: View {
     @StateObject private var api = APIClient.shared
     @StateObject private var downloads = DownloadStore.shared
     @State private var showLogin = false
-    @State private var showLogoutConfirm = false
     @State private var playDownloadItem: DownloadPlayItem?
     /// 影视源地址输入框（个人版）：只存本机 UserDefaults，不进代码、不进 Git。
     @State private var sourceInput = ""
-    @State private var sourceMessage: String?
+    /// 输入框聚焦位：点保存/清除时先收键盘，否则 List 里键盘未收时
+    /// 那一下点按可能只用来收键盘、保存动作没触发。
+    @FocusState private var sourceFieldFocused: Bool
+    /// 进页时只从已保存值加载一次输入框（.task 会重跑就盖掉用户刚贴的地址）。
+    @State private var sourceLoaded = false
     /// 下载播放的会话（点下载行时新建；全屏播，关掉即停）。
     @State private var downloadSession: PlayerSession?
 
@@ -42,9 +45,6 @@ struct MineView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("未登录")
                                     .font(.headline)
-                                Text("登录后同步观看历史")
-                                    .font(.subheadline)
-                                    .foregroundColor(.secondary)
                             }
                         }
                         .padding(.vertical, 4)
@@ -95,14 +95,15 @@ struct MineView: View {
                     }
                 }
 
-                // 影视源（个人版，仅自己用）：用户自己粘贴源地址，
-                // 只存本机 UserDefaults，不上传、不分享、不写进代码。
-                // 不填时影视搜索/目录不请求；填错时保存会提示重填。
-                Section("影视源（仅自己用）") {
+                // 影视源：用户自己粘贴源地址，只存本机 UserDefaults，
+                // 不上传、不分享、不写进代码。不填时影视搜索/目录不请求。
+                Section("影视源") {
                     TextField("粘贴源地址", text: $sourceInput)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .focused($sourceFieldFocused)
+                        .onSubmit { saveSource() }
                     HStack {
                         Button("保存") {
                             saveSource()
@@ -112,20 +113,13 @@ struct MineView: View {
                             clearSource()
                         }
                     }
-                    if let sourceMessage {
-                        Text(sourceMessage)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Text("只存本机，不上传、不分享。画质不保证 4K，多数源只有 1080P。")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 }
 
                 Section {
                     if api.isLoggedIn {
+                        // 点“退出登录”就是退出，不弹确认框。
                         Button(role: .destructive) {
-                            showLogoutConfirm = true
+                            api.logout()
                         } label: {
                             Text("退出登录")
                         }
@@ -145,9 +139,6 @@ struct MineView: View {
                         Text("limi")
                             .foregroundColor(.secondary)
                     }
-                    Text("首页、搜索、详情与播放使用动漫共和国官方接口；播放无需登录。")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 }
 
                 // 版本号：从 Bundle 读，不写死，跟着 project.yml 走。
@@ -157,6 +148,15 @@ struct MineView: View {
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .listRowBackground(Color.clear)
+                }
+
+                // 底部留白：底部是悬浮 tab 栏（不占安全区），不留白
+                // 最后一行会被 tab 栏挡住，看不全。
+                Section {
+                    Color.clear
+                        .frame(height: 96)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
             }
             .navigationTitle("我的")
@@ -185,16 +185,12 @@ struct MineView: View {
                     .onDisappear { OrientationLock.shared.exitFullscreen() }
                 }
             }
-            .confirmationDialog(
-                "退出登录？", isPresented: $showLogoutConfirm, titleVisibility: .visible
-            ) {
-                Button("退出登录", role: .destructive) {
-                    api.logout()
-                }
-                Button("取消", role: .cancel) {}
-            }
             .task {
-                sourceInput = LibreTVSource.configuredBaseURL ?? ""
+                // 只加载一次：进页重跑会盖掉用户刚贴的地址。
+                if !sourceLoaded {
+                    sourceInput = LibreTVSource.configuredBaseURL ?? ""
+                    sourceLoaded = true
+                }
                 if api.isLoggedIn, api.currentUser == nil {
                     _ = try? await api.userInfo()
                 }
@@ -212,26 +208,25 @@ struct MineView: View {
     }
 
     /// 保存影视源地址：空输入即清除；地址无效（不是 http(s) 开头）
-    /// 时不存，只提示重填。
+    /// 时不存。点保存就是保存，不弹提示；输入框里留着保存后的地址，
+    /// 下次进页也还显示着。
     private func saveSource() {
+        // 先收键盘：键盘未收时 List 里那一下点按可能只用来收键盘。
+        sourceFieldFocused = false
         let raw = sourceInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.isEmpty {
             clearSource()
             return
         }
-        guard LibreTVSource.normalizeBaseURL(raw) != nil else {
-            sourceMessage = "地址无效：需要 http(s) 开头的接口地址"
-            return
-        }
+        guard LibreTVSource.normalizeBaseURL(raw) != nil else { return }
         LibreTVSource.saveBaseURL(raw)
         sourceInput = LibreTVSource.configuredBaseURL ?? raw
-        sourceMessage = "已保存到本机，仅自己用"
     }
 
     private func clearSource() {
+        sourceFieldFocused = false
         LibreTVSource.clearBaseURL()
         sourceInput = ""
-        sourceMessage = "已清除"
     }
 
     private func avatarView(urlString: String?) -> some View {

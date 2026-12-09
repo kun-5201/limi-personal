@@ -124,6 +124,21 @@ final class VLCPlayer: NSObject, ObservableObject {
         mediaPlayer.media = VLCMedia(url: url)
         mediaPlayer.play()
         mediaPlayer.rate = Float(playbackSpeed)
+        // 缓冲超时：15 秒还没进过一次播放、还在缓冲，就报加载失败。
+        // 只靠状态回调不够——VLC 卡在 .buffering/.opening 时常常不再变
+        // 状态，不设这个定时器就永远等下去，PlayerView 的换线也触发不了。
+        // 换源会改 lastLoadDate，旧的定时器回来一看日期变了就作废。
+        let loadDate = lastLoadDate
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            await MainActor.run { [weak self] in
+                guard let self, self.lastLoadDate == loadDate,
+                      !self.hasPlayedCurrentMedia, self.errorMessage == nil,
+                      self.isBuffering
+                else { return }
+                self.errorMessage = "视频加载失败"
+            }
+        }
     }
 
     func pause() { mediaPlayer.pause() }

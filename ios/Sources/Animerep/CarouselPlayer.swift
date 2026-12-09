@@ -3,30 +3,49 @@ import AVKit
 import CoreMedia
 import SwiftUI
 
-/// 首页视频轮播：4 个用户提供的内置 HEVC 视频（carousel1–4.mp4，720p 16:9，
-/// 共约 24MB，打进 App bundle；不转码、不压缩）。
+/// 首页视频轮播：默认是哲风壁纸的宽屏动态壁纸（HaoCarouselSource 拉的
+/// 一批 4 个预览视频，960x540 16:9，拉流播）；拉不到时用内置的 4 个
+/// HEVC 视频（carousel1–4.mp4，720p 16:9，共约 24MB，打进 App bundle）兜底。
 /// 每个视频静音自动播放、循环；切页时只播当前页（上一页暂停，省电省流量）。
 /// 轮播卡片上不加任何标题/副标题——视频本身没有标题，不编假数据；
 /// 点按视频全屏带声音播放。
 final class CarouselPlayerManager: ObservableObject {
     static let videoNames = ["carousel1", "carousel2", "carousel3", "carousel4"]
 
-    let players: [AVQueuePlayer]
+    @Published private(set) var players: [AVQueuePlayer] = []
+    /// 当前这批视频的地址（和 players 一一对应；点按全屏播的就是它）。
+    private(set) var currentURLs: [URL] = []
     private var loopers: [AVPlayerLooper] = []
 
     init() {
+        loadBundled()
+    }
+
+    /// 换一批远程视频（哲风壁纸）：旧播放器全停掉，重建 4 个静音循环播放器。
+    func load(urls: [URL]) {
+        pauseAll()
         var created: [AVQueuePlayer] = []
-        for name in Self.videoNames {
-            guard let url = Bundle.main.url(forResource: name, withExtension: "mp4") else { continue }
+        var newLoopers: [AVPlayerLooper] = []
+        for url in urls {
             let item = AVPlayerItem(url: url)
             let player = AVQueuePlayer(playerItem: item)
             player.isMuted = true
             player.actionAtItemEnd = .none
             let looper = AVPlayerLooper(player: player, templateItem: item)
-            loopers.append(looper)
+            newLoopers.append(looper)
             created.append(player)
         }
-        self.players = created
+        loopers = newLoopers
+        players = created
+        currentURLs = urls
+    }
+
+    /// 内置视频兜底：bundle 里的 carousel1–4.mp4。
+    func loadBundled() {
+        let urls = Self.videoNames.compactMap {
+            Bundle.main.url(forResource: $0, withExtension: "mp4")
+        }
+        load(urls: urls)
     }
 
     func play(index: Int) {
@@ -45,16 +64,9 @@ final class CarouselPlayerManager: ObservableObject {
     }
 
     func url(index: Int) -> URL? {
-        guard Self.videoNames.indices.contains(index) else { return nil }
-        return Bundle.main.url(forResource: Self.videoNames[index], withExtension: "mp4")
+        guard currentURLs.indices.contains(index) else { return nil }
+        return currentURLs[index]
     }
-}
-
-/// 全屏播放的视频（轮播点按后弹出）：带声音、原生控制条。
-struct FullscreenCarouselItem: Identifiable {
-    let id = UUID()
-    let url: URL
-    let startTime: Double
 }
 
 /// 无控制条的视频层：AVPlayerLayer 铺满，用于轮播卡片。
@@ -86,66 +98,5 @@ final class PlayerLayerView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         playerLayer.frame = bounds
-    }
-}
-
-/// 轮播视频点按后进的正常播放器：原生 AVPlayerViewController（带声音、原生控制、
-/// 画中画），导航栏有关闭按钮，点按返回首页（v1.0.3：之前是全屏播、没法返回，只能杀 App）。
-struct CarouselPlayView: View {
-    let url: URL
-    let startTime: Double
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var player: AVPlayer
-
-    init(url: URL, startTime: Double) {
-        self.url = url
-        self.startTime = startTime
-        self._player = State(initialValue: AVPlayer(url: url))
-    }
-
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                CarouselAVPlayerView(player: player)
-                    .ignoresSafeArea()
-            }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
-            .onAppear {
-                if startTime > 0 {
-                    player.seek(to: CMTime(seconds: startTime, preferredTimescale: 600))
-                }
-                player.play()
-            }
-            .onDisappear {
-                player.pause()
-            }
-        }
-    }
-}
-
-/// 轮播播放器用的 AVPlayerViewController 包装（系统原生控制条、画中画）。
-private struct CarouselAVPlayerView: UIViewControllerRepresentable {
-    let player: AVPlayer
-
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
-        controller.player = player
-        controller.showsPlaybackControls = true
-        controller.allowsPictureInPicturePlayback = true
-        controller.entersFullScreenWhenPlaybackBegins = false
-        return controller
-    }
-
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        if uiViewController.player !== player {
-            uiViewController.player = player
-        }
     }
 }

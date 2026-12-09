@@ -395,7 +395,16 @@ struct LibreTVDetailView: View {
                 playerSession.onDirectLineChanged = { next in
                     juziPlayingLine = next.displayLineName
                 }
+                // 解析只做一次：上面解析出的结果先给“正在播”显示用，
+                // playJuzi 里 loadPart 第一次调解析器时直接复用这份结果，
+                // 不再对同一集解析第二次（两次解析浪费一次请求，token 还可能变）。
+                // 切集 / 换线时解析器再按正常流程实时解析。
+                var firstResolved: JuziResolved? = resolved
                 await playerSession.playJuzi(episodes: names, part: part) { name, excluding in
+                    if excluding.isEmpty, name == part, let cached = firstResolved {
+                        firstResolved = nil
+                        return cached
+                    }
                     guard let ep = JuziSource.episodeNumber(fromName: name) else { return nil }
                     return await JuziSource.resolveEpisode(
                         detail: detail, episode: ep, preferredLine: choice, excluding: excluding)
