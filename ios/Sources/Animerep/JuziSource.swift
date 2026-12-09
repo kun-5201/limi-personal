@@ -661,6 +661,12 @@ enum JuziSource {
             guard let id = pbInt(bean, 3),
                 let name = pbString(bean, 5), !name.isEmpty
             else { return nil }
+            // 封面在字段 2 里，是嵌套消息：先内层解析再取字段 2 的干净 URL。
+            // 直接把原始串当 URL 会带上 0x12 长度前缀，URL(string:) 建不出来。
+            var cover: String?
+            if let coverBytes = pbBytes(bean, 2) {
+                cover = pbString(pbParse(coverBytes), 2)
+            }
             return JuziVideo(
                 dramaId: id,
                 name: name,
@@ -669,9 +675,71 @@ enum JuziSource {
                 remark: pbString(bean, 13),
                 actor: pbString(bean, 12),
                 director: pbString(bean, 7),
-                brief: pbString(bean, 4))
+                brief: pbString(bean, 4),
+                cover: cover,
+                cateType: pbInt(bean, 9))
         }
         return (total, items)
+    }
+
+    // MARK: - 分类列表
+
+    /// 分类浏览：POST /api/proto/v5/drama/category，query = page=页&pagesize=20。
+    /// 不带分类参数时服务端回全部片子的分页（total 约 28 万），
+    /// 每条与搜索结果同一形状（含封面字段 2、分类字段 9）。
+    static func categoryList(page: Int = 1) async throws -> (total: Int, items: [JuziVideo]) {
+        let query = "page=\(page)&pagesize=20"
+        let message = try await securePost(path: "/api/proto/v5/drama/category", query: query)
+        let total = pbInt(message, 16) ?? 0
+        let items = pbMessages(message, 1).compactMap { bean -> JuziVideo? in
+            guard let id = pbInt(bean, 3),
+                let name = pbString(bean, 5), !name.isEmpty
+            else { return nil }
+            var cover: String?
+            if let coverBytes = pbBytes(bean, 2),
+                let url = pbString(pbParse(coverBytes), 2)
+            {
+                cover = url
+            }
+            return JuziVideo(
+                dramaId: id,
+                name: name,
+                area: pbString(bean, 1),
+                year: pbInt(bean, 14),
+                remark: pbString(bean, 13),
+                actor: pbString(bean, 12),
+                director: pbString(bean, 7),
+                brief: pbString(bean, 4),
+                cover: cover,
+                cateType: pbInt(bean, 9))
+        }
+        return (total, items)
+    }
+
+    /// 某分类的列表：服务端分类接口不接受分类参数，只回全部片子的分页，
+    /// 这里按服务端给的分类字段（cateType）本地过滤：
+    /// 电影 = 20，电视剧 = 21（实测：电影、电视剧、动漫、短剧分别为
+    /// 20、21、23、24）。从 startingAt 页开始拉，最多拉 5 页，
+    /// 凑够 20 条就停，返回（本页条目，下次接着拉的服务端页码）。
+    static func categoryVideos(
+        for category: LibreTVCategory, startingAt serverPage: Int, want: Int = 20
+    ) async throws -> (items: [JuziVideo], nextServerPage: Int) {
+        let wanted = category == .movie ? 20 : 21
+        var collected: [JuziVideo] = []
+        var seen = Set<Int>()
+        var page = max(1, serverPage)
+        let lastPage = page + 4
+        while collected.count < want, page <= lastPage {
+            let (_, items) = try await categoryList(page: page)
+            if items.isEmpty { break }
+            for item in items where item.cateType == wanted {
+                if seen.insert(item.dramaId).inserted {
+                    collected.append(item)
+                }
+            }
+            page += 1
+        }
+        return (Array(collected.prefix(want)), page)
     }
 
     // MARK: - 详情
@@ -740,12 +808,55 @@ enum JuziSource {
 
     // MARK: - 选集解析（默认优先 4K-3，失败自动换线；token 过期重跑解析）
 
-    /// 某集按线路优先级逐条解析，直到拿到 http(s) 直链为止。
-    /// preferredLine 指定时（详情页手动选线）先试该线路，失败再按默认顺序换线；
-    /// .auto 时直接按默认顺序。解析地址有时效，播之前现解析、不缓存 play_url。
+    /// 探活：解析出的地址在交给播放器之前先验证能不能拉到流。
+    /// 先 HEAD（带解析返回的请求头），HEAD 拿不到时退回 Range GET
+    /// 只取前 1KB。只接受 2xx 且 Content-Type 是 m3u8 / 视频的，
+    /// 网页 HTML、403、404、断连一律不接受——解析成功不等于能播。
+    static func probeURL(_ urlString: String, headers: [String: String]) async -> Bool {
+        guard let url = URL(string: urlString) else { return false }
+        for method in ["HEAD", "GET"] {
+            var request = URLRequest(
+                url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+            request.httpMethod = method
+            if method == "GET" {
+                request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+            }
+            for (key, value) in headers {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            request.setValue(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                forHTTPHeaderField: "User-Agent")
+            do {
+                let (_, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse,
+                    (200..<300).contains(http.statusCode)
+                else { continue }
+                let type = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                if type.isEmpty { return true }
+                if type.contains("mpegurl") || type.contains("video/")
+                    || type.contains("octet-stream")
+                {
+                    return true
+                }
+                return false
+            } catch {
+                continue
+            }
+        }
+        return false
+    }
+
+    /// 某集按线路优先级逐条解析，直到拿到能拉到流的直链为止。
+    /// excluding 是已试过且播不了的线路（解析失败、探活失败、播放失败都会
+    /// 记进来），换线时不再试同一条。候选范围是该集全部线路：
+    /// 先按默认顺序试，默认顺序里没有的线路再按详情顺序补上，
+    /// 解析回 token / 非 URL 的跳过，不把 token 当地址播。
+    /// 解析地址有时效，播之前现解析、不缓存 play_url。
     static func resolveEpisode(
         detail: JuziDetail, episode: Int,
-        preferredLine: JuziLineChoice = .auto
+        preferredLine: JuziLineChoice = .auto,
+        excluding: Set<String> = []
     ) async -> JuziResolved? {
         let lines = detail.videos.filter { $0.episode == episode }
         guard !lines.isEmpty else { return nil }
@@ -754,11 +865,15 @@ enum JuziSource {
             order.removeAll { $0 == source }
             order.insert(source, at: 0)
         }
-        for source in order {
+        for line in lines where !order.contains(line.source) {
+            order.append(line.source)
+        }
+        for source in order where !excluding.contains(source) {
             guard let line = lines.first(where: { $0.source == source }) else { continue }
             guard let parsed = try? await parse(source: line.source, path: line.path),
                 parsed.playURL.hasPrefix("http://") || parsed.playURL.hasPrefix("https://")
             else { continue }
+            guard await probeURL(parsed.playURL, headers: parsed.headers) else { continue }
             return JuziResolved(
                 url: parsed.playURL,
                 source: line.source,
@@ -771,10 +886,11 @@ enum JuziSource {
     /// 用缓存的详情（没有就先拉详情）解析某集；详情页切集、重播时调。
     static func resolveEpisodeURL(
         dramaId: Int, episode: Int,
-        preferredLine: JuziLineChoice = .auto
+        preferredLine: JuziLineChoice = .auto,
+        excluding: Set<String> = []
     ) async -> JuziResolved? {
         guard let detail = try? await detail(dramaId: dramaId) else { return nil }
-        return await resolveEpisode(detail: detail, episode: episode, preferredLine: preferredLine)
+        return await resolveEpisode(detail: detail, episode: episode, preferredLine: preferredLine, excluding: excluding)
     }
 
     /// 集名 "第12集" → 12（详情页切集时把选中的集名转回集号）。
@@ -791,7 +907,7 @@ enum JuziSource {
 
 // MARK: - 模型
 
-/// 橘子搜索结果里的一部片子（drama id 是 Int）。
+/// 搜索/分类结果里的一部片子（drama id 是 Int）。
 struct JuziVideo: Identifiable, Hashable {
     let dramaId: Int
     let name: String
@@ -801,19 +917,23 @@ struct JuziVideo: Identifiable, Hashable {
     let actor: String?
     let director: String?
     let brief: String?
+    /// 封面：搜索结果字段 2（嵌套消息，内层字段 2 是干净 URL）。
+    let cover: String?
+    /// 服务端给的分类字段（字段 9）：电影 20、电视剧 21、动漫 23、短剧 24。
+    let cateType: Int?
 
     var id: Int { dramaId }
 
     /// 转现有 LibreTVVideo（只为复用搜索结果卡与详情页跳转，
-    /// provider 标 .juzi，详情页据此走橘子接口、不走 CMS）。
+    /// provider 标 .juzi，详情页据此走另一套接口、不走 CMS）。
     func toLibreTVVideo() -> LibreTVVideo {
         LibreTVVideo(
             vodId: "\(dramaId)",
             name: name,
-            pic: nil,
+            pic: cover,
             year: year.map(String.init),
             area: area,
-            typeName: "橘子",
+            typeName: nil,
             remarks: remark,
             provider: .juzi)
     }
@@ -862,14 +982,31 @@ struct JuziParsed {
     let message: String
 }
 
-/// 某集解析成功的线路：直链 + 线路名（详情页显示“正在播：自建4K-3”用）。
+/// 某集解析成功的线路：直链 + 线路名（详情页显示“正在播：…”用）。
 struct JuziResolved {
     let url: String
     let source: String
     let sourceCN: String
-    /// 是否 4K 线：只有 newxfyun（自建4K-3）第 1 集实测过 3840x1632，
+    /// 是否 4K 线：只有 newxfyun（4K-3）第 1 集实测过 3840x1632，
     /// 其他集未验证；这里只标记线路身份，不宣称每集都是 4K。
     let is4K: Bool
+
+    /// 界面显示的线路名：不带来源字样（“自建4K-3”→“4K-3”，
+    /// “NN蓝光”→“蓝光”，其余线路名按服务端原样显示）。
+    var displayLineName: String {
+        JuziLineName.display(for: sourceCN) + (is4K ? " · 4K" : "")
+    }
+}
+
+/// 线路名的界面显示：去掉来源相关的前缀/叫法，其余按原样。
+enum JuziLineName {
+    static func display(for sourceCN: String) -> String {
+        if sourceCN.hasPrefix("自建") {
+            return String(sourceCN.dropFirst("自建".count))
+        }
+        if sourceCN == "NN蓝光" { return "蓝光" }
+        return sourceCN
+    }
 }
 
 /// 详情页手动选线：自动（按默认顺序换线）或指定某条线先试。
@@ -882,9 +1019,9 @@ enum JuziLineChoice: Hashable {
         case .auto: return "自动"
         case let .line(source):
             switch source {
-            case "newxfyun": return "自建4K-3"
-            case "vod_1080": return "NN蓝光"
-            default: return source
+            case "newxfyun": return "4K-3"
+            case "vod_1080": return "蓝光"
+            default: return JuziLineName.display(for: source)
             }
         }
     }
@@ -902,12 +1039,12 @@ enum JuziError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .network(let error): return error.localizedDescription
-        case .invalidResponse: return "橘子源返回异常"
+        case .invalidResponse: return "影视源返回异常"
         case .api(let code, let message):
-            return message.isEmpty ? "橘子源返回异常（\(code)）" : message
-        case .keyExchangeFailed: return "橘子密钥交换失败"
-        case .certLoadFailed: return "橘子签名证书加载失败"
-        case .cryptoFailed: return "橘子签名计算失败"
+            return message.isEmpty ? "影视源返回异常（\(code)）" : message
+        case .keyExchangeFailed: return "密钥交换失败"
+        case .certLoadFailed: return "签名证书加载失败"
+        case .cryptoFailed: return "签名计算失败"
         case .noPlayableLine: return "该集没有可播的线路，换条线路或稍后重试"
         }
     }

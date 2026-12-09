@@ -17,13 +17,13 @@ struct LibreTVDetailView: View {
     @State private var errorMessage: String?
     @State private var selectedPart: String?
 
-    /// 橘子详情（provider == .juzi 时用；CMS 走上面的 detail）。
+    /// 默认路详情（provider == .juzi 时用；另一条路走上面的 detail）。
     @State private var juziDetail: JuziDetail?
-    /// 橘子手动选线：自动（默认优先自建4K-3，失败换线）或指定某条线先试。
+    /// 手动选线：自动（按默认顺序换线）或指定某条线先试。
     @State private var juziLineChoice: JuziLineChoice = .auto
     @State private var juziResolving = false
     @State private var juziResolveError: String?
-    /// 当前实际在播的线路（解析成功后显示，如“自建4K-3 · 4K”）。
+    /// 当前实际在播的线路（解析成功后显示，如“4K-3 · 4K”）。
     @State private var juziPlayingLine: String?
 
     private var isJuzi: Bool { video.provider == .juzi }
@@ -31,7 +31,7 @@ struct LibreTVDetailView: View {
     private var juziEpisodeNames: [String] {
         juziEpisodes.map { JuziSource.episodeName($0) }
     }
-    /// 详情页的简介：CMS 用 vod_content；橘子用 intro/brief（带 <p> 标签，先剥掉）。
+    /// 详情页的简介：另一条路用 vod_content；默认路用 intro/brief（带 <p> 标签，先剥掉）。
     private var detailIntro: String? {
         if isJuzi {
             let raw = juziDetail?.intro ?? juziDetail?.brief ?? ""
@@ -163,8 +163,8 @@ struct LibreTVDetailView: View {
             }
             Text(
                 isJuzi
-                    ? "橘子 4K · 自建4K-3 是真 4K（HEVC，VLC 软解）；播不了自动换线。"
-                    : "影视源 · 画质不保证 4K，多数源只有 1080P。"
+                    ? "播不了自动换线。"
+                    : "画质不保证 4K，多数源只有 1080P。"
             )
             .font(.animerepBody(size: AnimerepTokens.size13))
             .foregroundColor(text2)
@@ -172,8 +172,8 @@ struct LibreTVDetailView: View {
         .padding(.horizontal)
     }
 
-    /// 橘子选集：线路选择 + 选集网格。线路默认自动（优先自建4K-3，
-    /// 失败换 NN蓝光）；手动选线时先试该线路，失败再按默认顺序换线。
+    /// 选集：线路选择 + 选集网格。线路默认自动（按默认顺序换线，
+    /// 失败换下一条）；手动选线时先试该线路，失败再按默认顺序换线。
     /// 点集先实时解析（token 有时效，每集现解析），解析成功才起播。
     private var juziEpisodeSection: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -189,8 +189,8 @@ struct LibreTVDetailView: View {
             .padding(.horizontal)
             Picker("线路", selection: $juziLineChoice) {
                 Text("自动").tag(JuziLineChoice.auto)
-                Text("自建4K-3").tag(JuziLineChoice.line("newxfyun"))
-                Text("NN蓝光").tag(JuziLineChoice.line("vod_1080"))
+                Text(JuziLineChoice.line("newxfyun").displayName).tag(JuziLineChoice.line("newxfyun"))
+                Text(JuziLineChoice.line("vod_1080").displayName).tag(JuziLineChoice.line("vod_1080"))
             }
             .pickerStyle(.segmented)
             .padding(.horizontal)
@@ -340,7 +340,7 @@ struct LibreTVDetailView: View {
         isLoading = true
         errorMessage = nil
         if isJuzi, let dramaId = Int(video.vodId) {
-            // 橘子详情：走橘子私有接口，不走 CMS。
+            // 默认路详情：走默认路接口。
             do {
                 let detail = try await JuziSource.detail(dramaId: dramaId)
                 juziDetail = detail
@@ -370,9 +370,11 @@ struct LibreTVDetailView: View {
         Task { await playerSession.playDirect(episodes: detail.episodes, part: part) }
     }
 
-    /// 橘子点播：先实时解析当前集（token 有时效，每集现解析），
-    /// 解析失败自动换线（resolveEpisode 内按线路优先级逐条试）；
-    /// 解析成功后走 VLC 直连播，全屏切集时再实时解析该集。
+    /// 点播：先实时解析当前集（token 有时效，每集现解析），
+    /// 解析失败自动换线（resolveEpisode 内按线路优先级逐条试，
+    /// 接受前先探活）；解析成功后走 VLC 直连播，全屏切集时再实时解析该集。
+    /// 播放中某条线路播不了，会话会带着已试线路集合重新解析下一条，
+    /// 换线后这里更新“正在播”的线路名。
     private func playJuziSelected() {
         guard let detail = juziDetail, let part = currentPart,
             let episode = JuziSource.episodeNumber(fromName: part)
@@ -387,13 +389,16 @@ struct LibreTVDetailView: View {
             if let resolved {
                 await MainActor.run {
                     juziResolving = false
-                    juziPlayingLine = resolved.sourceCN + (resolved.is4K ? " · 4K" : "")
+                    juziPlayingLine = resolved.displayLineName
                 }
                 let names = detail.episodes.map { JuziSource.episodeName($0) }
-                await playerSession.playJuzi(episodes: names, part: part) { name in
+                playerSession.onDirectLineChanged = { next in
+                    juziPlayingLine = next.displayLineName
+                }
+                await playerSession.playJuzi(episodes: names, part: part) { name, excluding in
                     guard let ep = JuziSource.episodeNumber(fromName: name) else { return nil }
                     return await JuziSource.resolveEpisode(
-                        detail: detail, episode: ep, preferredLine: choice)?.url
+                        detail: detail, episode: ep, preferredLine: choice, excluding: excluding)
                 }
             } else {
                 await MainActor.run {

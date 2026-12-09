@@ -9,10 +9,11 @@ import SwiftUI
 struct LibreTVCategoryView: View {
     let category: LibreTVCategory
 
-    /// 影视源提供方（与搜索页共用同一选择，存在本机）。
-    @AppStorage("limi.libretv.provider") private var providerRaw = "cms"
+    /// 影视源提供方（与搜索页共用同一选择，存在本机，
+    /// 界面上不显示选择器，默认走第一条路）。
+    @AppStorage("limi.libretv.provider") private var providerRaw = "juzi"
     private var provider: LibreTVProvider {
-        LibreTVProvider(rawValue: providerRaw) ?? .cms
+        LibreTVProvider(rawValue: providerRaw) ?? .juzi
     }
 
     @State private var items: [LibreTVVideo] = []
@@ -21,6 +22,11 @@ struct LibreTVCategoryView: View {
     @State private var isLoading = false
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
+    /// 还有没有下一页：某次拉回空列表就视为到底，滑到底不再请求。
+    @State private var hasMorePages = true
+    /// 默认路的服务端分页游标（分类接口只回全部片子的分页，
+    /// 按分类字段本地过滤，游标接着上次的位置往后拉）。
+    @State private var nextServerPage = 1
 
     private var hasSource: Bool {
         provider == .juzi || LibreTVSource.configuredBaseURL != nil
@@ -33,30 +39,7 @@ struct LibreTVCategoryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 源选择（与搜索页共用）：橘子没有电影 / 电视剧分类树，
-            // 选橘子时这里只给说明，入口在影视搜索页。
-            Picker("影视源", selection: $providerRaw) {
-                Text(LibreTVProvider.cms.displayName).tag("cms")
-                Text(LibreTVProvider.juzi.displayName).tag("juzi")
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal)
-            .padding(.top, 8)
-            if provider == .juzi {
-                VStack(spacing: 8) {
-                    Image(systemName: "film")
-                        .font(.largeTitle)
-                        .foregroundColor(.secondary)
-                    Text("橘子源没有\(category.title)分类")
-                        .foregroundColor(.secondary)
-                    Text("橘子没有电影 / 电视剧分类树，去影视搜索页选“橘子 4K”按片名搜；默认优先自建4K-3（真 4K，HEVC，VLC 软解）。")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 32)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if !hasSource {
+            if !hasSource {
                 VStack(spacing: 8) {
                     Image(systemName: "film")
                         .font(.largeTitle)
@@ -89,7 +72,7 @@ struct LibreTVCategoryView: View {
                         .foregroundColor(.secondary)
                     Text("该分类下没有内容")
                         .foregroundColor(.secondary)
-                    Text("源可能没有这个分类，换个源再试。")
+                    Text("换个分类或稍后重试。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -125,7 +108,7 @@ struct LibreTVCategoryView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                     }
-                    if !items.isEmpty {
+                    if !items.isEmpty, provider == .cms {
                         Text("画质不保证 4K，多数源只有 1080P。")
                             .font(.caption)
                             .foregroundColor(.secondary)
@@ -140,8 +123,6 @@ struct LibreTVCategoryView: View {
     }
 
     private func load(page: Int) async {
-        // 橘子没有分类树，不走 CMS 的分类接口。
-        guard provider == .cms else { return }
         guard hasSource else { return }
         if page == 1 {
             guard !hasLoaded else { return }
@@ -151,7 +132,17 @@ struct LibreTVCategoryView: View {
         }
         errorMessage = nil
         do {
-            let list = try await LibreTVSource.categoryVideos(for: category, page: page)
+            let list: [LibreTVVideo]
+            if provider == .juzi {
+                // 默认路没有分类树：分类接口回全部片子的分页，
+                // 按服务端给的分类字段本地过滤出电影 / 电视剧。
+                let (found, next) = try await JuziSource.categoryVideos(
+                    for: category, startingAt: page == 1 ? 1 : nextServerPage)
+                nextServerPage = next
+                list = found.map { $0.toLibreTVVideo() }
+            } else {
+                list = try await LibreTVSource.categoryVideos(for: category, page: page)
+            }
             if page == 1 {
                 items = list
                 hasLoaded = true
@@ -159,6 +150,7 @@ struct LibreTVCategoryView: View {
                 var seen = Set(items.map(\.id))
                 items.append(contentsOf: list.filter { seen.insert($0.id).inserted })
             }
+            if list.isEmpty { hasMorePages = false }
             self.page = page
         } catch {
             errorMessage = error.localizedDescription
@@ -168,7 +160,7 @@ struct LibreTVCategoryView: View {
     }
 
     private func loadMore() async {
-        guard !isLoading, !isLoadingMore, hasLoaded else { return }
+        guard !isLoading, !isLoadingMore, hasLoaded, hasMorePages else { return }
         await load(page: page + 1)
     }
 }

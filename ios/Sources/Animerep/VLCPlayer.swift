@@ -71,6 +71,10 @@ final class VLCPlayer: NSObject, ObservableObject {
     private var pendingSeek: Double?
     private var pollTimer: Timer?
     private var backgroundObserver: NSObjectProtocol?
+    /// 本次 load 有没有进过一次播放：拉不到流时 VLC 常常直接走到 .stopped
+    /// 而不是 .error，不记这个就永远报不出失败，换线也触发不了。
+    private var hasPlayedCurrentMedia = false
+    private var lastLoadDate = Date.distantPast
 
     override init() {
         super.init()
@@ -114,6 +118,8 @@ final class VLCPlayer: NSObject, ObservableObject {
     func load(url: URL, startTime: Double = 0) {
         errorMessage = nil
         progress.reset()
+        hasPlayedCurrentMedia = false
+        lastLoadDate = Date()
         pendingSeek = startTime > 0 ? startTime : nil
         mediaPlayer.media = VLCMedia(url: url)
         mediaPlayer.play()
@@ -327,6 +333,7 @@ extension VLCPlayer: VLCMediaPlayerDelegate {
                 mediaPlayer.pause()
                 return
             }
+            hasPlayedCurrentMedia = true
             isPlaying = true
             isBuffering = false
             errorMessage = nil
@@ -346,6 +353,14 @@ extension VLCPlayer: VLCMediaPlayerDelegate {
         case .stopped:
             isPlaying = false
             isBuffering = false
+            // 从没进过播放就停了（拉不到流的典型表现）：对外报失败，
+            // 否则上层以为只是停了，换线/报错都触发不了。
+            // load 后 1 秒内的停不算（切源瞬间的状态抖动）。
+            if !hasPlayedCurrentMedia, errorMessage == nil,
+                Date().timeIntervalSince(lastLoadDate) > 1
+            {
+                errorMessage = "视频加载失败"
+            }
         case .ended:
             isPlaying = false
             isBuffering = false

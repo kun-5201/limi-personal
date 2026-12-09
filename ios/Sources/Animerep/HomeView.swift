@@ -37,10 +37,14 @@ struct HomeView: View {
     @State private var fullscreenVideo: FullscreenCarouselItem?
     @State private var showAllVideos = false
     @State private var allVideosChannel: Channel?
-    // 目录新增入口（影视源个人版）：电影 / 电视剧。走用户自己填的 CMS 源，
+    // 目录新增入口（影视源个人版）：电影 / 电视剧。走影视源接口，
     // 不占用动漫频道的 selectedChannel，不动原有频道逻辑与推荐分区。
-    @State private var libreTVCategory: LibreTVCategory?
-    @State private var showLibreTVCategory = false
+    // 点按后在首页直接切到该分类的列表（和点动漫频道一样），不跳新页。
+    @State private var libreTVCategorySelected: LibreTVCategory?
+    @State private var libreTVItems: [LibreTVVideo] = []
+    @State private var libreTVPage = 1
+    @State private var libreTVServerPage = 1
+    @State private var libreTVHasMore = true
     @State private var showStickyTopBar = false
 
     private let pageSize = 20
@@ -94,6 +98,38 @@ struct HomeView: View {
                                             channel: section.channel)
                                     }
                                 }
+                            } else if libreTVCategorySelected != nil {
+                                LazyVGrid(columns: columns, spacing: 16) {
+                                    ForEach(libreTVItems) { video in
+                                        NavigationLink(value: video) {
+                                            LibreTVVideoCard(video: video)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .onAppear {
+                                            if video.id == libreTVItems.last?.id {
+                                                Task { await loadMore() }
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal)
+                                if isLoading, libreTVItems.isEmpty {
+                                    ProgressView()
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 24)
+                                }
+                                if isLoadingMore {
+                                    ProgressView()
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                }
+                                if !libreTVItems.isEmpty {
+                                    Text("共 \(libreTVItems.count) 部")
+                                        .font(.animerepBody(size: AnimerepTokens.size12))
+                                        .foregroundColor(AnimerepTokens.ink3)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.bottom, 8)
+                                }
                             } else {
                                 LazyVGrid(columns: columns, spacing: 16) {
                                     ForEach(videos) { video in
@@ -138,11 +174,6 @@ struct HomeView: View {
                     }
                     .navigationDestination(isPresented: $showAllVideos) {
                         AllVideosView(channel: allVideosChannel, allChannels: channels)
-                    }
-                    .navigationDestination(isPresented: $showLibreTVCategory) {
-                        if let category = libreTVCategory {
-                            LibreTVCategoryView(category: category)
-                        }
                     }
                     .refreshable { await reload() }
                     .task { await initialLoad() }
@@ -266,6 +297,7 @@ struct HomeView: View {
                     guard !isRecommended else { return }
                     isRecommended = true
                     selectedChannel = nil
+                    libreTVCategorySelected = nil
                     Task { await loadRecommendedIfNeeded() }
                 } label: {
                     Text("推荐")
@@ -277,25 +309,18 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
                 channelChip(id: nil, name: "全部")
-                ForEach(channels) { channel in
+                // 国漫（id 21）及之前的动漫频道。
+                ForEach(Array(channels.prefix(channelsBeforeGuomanEnd))) { channel in
                     channelChip(id: channel.id, name: channel.name)
                 }
-                // 目录新增入口（影视源个人版）：电影 / 电视剧。原有动漫频道
-                // （日漫、国漫等）全保留，顺序不动；这两个是导航入口，
-                // 点按进 CMS 源的分类列表，不改 selectedChannel、不过滤首页。
+                // 电影 / 电视剧：放在国漫后面，点按和动漫频道一样，
+                // 在首页直接切到该分类的列表，不跳新页。
                 ForEach(LibreTVCategory.allCases) { category in
-                    Button {
-                        libreTVCategory = category
-                        showLibreTVCategory = true
-                    } label: {
-                        Text(category.title)
-                            .font(.animerepBody(size: AnimerepTokens.size16, weight: .regular))
-                            .foregroundColor(Color.white.opacity(0.7))
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .glassChipTinted(Color.black)
-                    }
-                    .buttonStyle(.plain)
+                    libreTVChip(category: category)
+                }
+                // 国漫之后的动漫频道。
+                ForEach(Array(channels.dropFirst(channelsBeforeGuomanEnd))) { channel in
+                    channelChip(id: channel.id, name: channel.name)
                 }
                 // “全部视频”筛选页入口：带当前选中的频道进去（未选即全部频道）。
                 Button {
@@ -321,12 +346,23 @@ struct HomeView: View {
         }
     }
 
+    /// 电影 / 电视剧两个入口插在国漫后面：取国漫（id 21）在频道列表里的
+    /// 位置 + 1；接口没给国漫时退回前 3 个频道后面。
+    private var channelsBeforeGuomanEnd: Int {
+        if let index = channels.firstIndex(where: { $0.id == 21 }) {
+            return index + 1
+        }
+        return min(3, channels.count)
+    }
+
     private func channelChip(id: Int?, name: String) -> some View {
         let selected = !isRecommended && selectedChannel == id
+            && libreTVCategorySelected == nil
         return Button {
             guard !selected else { return }
             isRecommended = false
             selectedChannel = id
+            libreTVCategorySelected = nil
             Task { await reload() }
         } label: {
             Text(name)
@@ -337,6 +373,27 @@ struct HomeView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 // 玻璃是效果层：选中粉色玻璃、未选黑底，只加玻璃质感。
+                .glassChipTinted(selected ? AnimerepTokens.channelSelected : Color.black)
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 电影 / 电视剧入口（和动漫频道同一个样式与选中态）：
+    /// 点按在首页直接切到该分类的列表，不跳新页。
+    private func libreTVChip(category: LibreTVCategory) -> some View {
+        let selected = !isRecommended && libreTVCategorySelected == category
+        return Button {
+            guard !selected else { return }
+            isRecommended = false
+            selectedChannel = nil
+            libreTVCategorySelected = category
+            Task { await loadLibreTV(page: 1) }
+        } label: {
+            Text(category.title)
+                .font(.animerepBody(size: AnimerepTokens.size16, weight: selected ? .semibold : .regular))
+                .foregroundColor(selected ? .white : Color.white.opacity(0.7))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
                 .glassChipTinted(selected ? AnimerepTokens.channelSelected : Color.black)
         }
         .buttonStyle(.plain)
@@ -450,6 +507,10 @@ struct HomeView: View {
     }
 
     private func reload() async {
+        if libreTVCategorySelected != nil {
+            await loadLibreTV(page: 1)
+            return
+        }
         if isRecommended {
             await loadRecommended()
             return
@@ -468,6 +529,10 @@ struct HomeView: View {
     }
 
     private func loadMore() async {
+        if libreTVCategorySelected != nil {
+            await loadLibreTV(page: libreTVPage + 1)
+            return
+        }
         guard !isRecommended, !isLoading, !isLoadingMore, videos.count < total else { return }
         isLoadingMore = true
         do {
@@ -480,6 +545,51 @@ struct HomeView: View {
             errorMessage = error.localizedDescription
         }
         isLoading = false
+    }
+
+    /// 首页电影 / 电视剧列表：默认路走分类接口（按服务端分类字段过滤），
+    /// 另一条路走 CMS 分类接口。点按进详情能播，和动漫频道同一套跳转。
+    private func loadLibreTV(page: Int) async {
+        guard let category = libreTVCategorySelected else { return }
+        if page == 1 {
+            isLoading = true
+            libreTVItems = []
+            libreTVPage = 1
+            libreTVServerPage = 1
+            libreTVHasMore = true
+        } else {
+            guard libreTVHasMore, !isLoading, !isLoadingMore else { return }
+            isLoadingMore = true
+        }
+        errorMessage = nil
+        do {
+            let provider = LibreTVProvider(
+                rawValue: UserDefaults.standard.string(forKey: "limi.libretv.provider") ?? "juzi") ?? .juzi
+            let list: [LibreTVVideo]
+            if provider == .juzi {
+                let (found, next) = try await JuziSource.categoryVideos(
+                    for: category, startingAt: page == 1 ? 1 : libreTVServerPage)
+                libreTVServerPage = next
+                list = found.map { $0.toLibreTVVideo() }
+            } else {
+                guard LibreTVSource.configuredBaseURL != nil else {
+                    throw LibreTVError.noSourceConfigured
+                }
+                list = try await LibreTVSource.categoryVideos(for: category, page: page)
+            }
+            if page == 1 {
+                libreTVItems = list
+            } else {
+                var seen = Set(libreTVItems.map(\.id))
+                libreTVItems.append(contentsOf: list.filter { seen.insert($0.id).inserted })
+            }
+            if list.isEmpty { libreTVHasMore = false }
+            libreTVPage = page
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoading = false
+        isLoadingMore = false
     }
 }
 

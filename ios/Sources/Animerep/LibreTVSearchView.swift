@@ -1,14 +1,14 @@
 import SwiftUI
 
-/// 影视搜索页（个人版）：搜用户自己填的 CMS 源或橘子 4K（橘汁 TV 私有接口），不碰动漫共和国接口。
+/// 影视搜索页（个人版）：搜影视源，不碰动漫共和国接口。
 ///
-/// 入口在搜索页分段“影视”里。CMS 源未填时只给提示，不请求；
-/// 橘子不用填地址。目录（电影 / 电视剧）与搜索结果都走同一套源，
+/// 入口在搜索页分段“影视”里。源没配好时只给提示，不请求；
+/// 目录（电影 / 电视剧）与搜索结果都走同一套源，
 /// 点结果进 LibreTVDetailView 选集、用现有 VLC 播 m3u8。
 struct LibreTVSearchView: View {
-    /// 影视源提供方（本机存着，搜索页与分类页共用同一选择）：
-    /// CMS 源（用户自己填的地址）或橘子 4K（橘汁 TV 私有接口）。
-    @AppStorage("limi.libretv.provider") private var providerRaw = "cms"
+    /// 影视源提供方（本机存着，搜索页与分类页共用同一选择，
+    /// 界面上不显示选择器，默认走第一条路）。
+    @AppStorage("limi.libretv.provider") private var providerRaw = "juzi"
     private var provider: LibreTVProvider {
         LibreTVProvider(rawValue: providerRaw) ?? .cms
     }
@@ -33,20 +33,6 @@ struct LibreTVSearchView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 源选择：CMS 源是用户自己填的地址；橘子 4K 是橘汁 TV 私有接口，
-            // 不用填地址，默认优先自建4K-3（真 4K，HEVC，VLC 软解）。
-            Picker("影视源", selection: $providerRaw) {
-                Text(LibreTVProvider.cms.displayName).tag("cms")
-                Text(LibreTVProvider.juzi.displayName).tag("juzi")
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal)
-            .padding(.top, 8)
-            .onChange(of: providerRaw) { _ in
-                results = []
-                hasSearched = false
-                errorMessage = nil
-            }
             // 搜索框：与动漫搜索同一套样式（深灰圆角长条 + 放大镜 + 红色搜索字）。
             HStack(spacing: 8) {
                 HStack {
@@ -97,30 +83,19 @@ struct LibreTVSearchView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !hasSearched {
-                // 未搜状态：CMS 源显示目录（电影 / 电视剧）；橘子没有
-                // 电影/电视剧分类树，直接搜片名。
+                // 未搜状态：默认路显示一句提示；另一条路显示目录（电影 / 电视剧）。
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
                         if provider == .juzi {
                             VStack(alignment: .leading, spacing: 8) {
-                                Text("橘子源没有电影 / 电视剧分类，直接搜片名。")
+                                Text("输入片名搜索电影、电视剧。")
                                     .font(.animerepBody(size: AnimerepTokens.size14))
                                     .foregroundColor(AnimerepTokens.ink)
-                                Text("默认优先自建4K-3（真 4K，HEVC，VLC 软解），播不了自动换 NN蓝光。")
-                                    .font(.animerepBody(size: AnimerepTokens.size13))
-                                    .foregroundColor(.secondary)
                             }
                             .padding(.horizontal)
                         } else {
                             directorySection
                         }
-                        Text(
-                            provider == .juzi
-                                ? "自建4K-3 是真 4K（HEVC，VLC 软解）；其他线路多为 1080P。"
-                                : "画质不保证 4K，多数源只有 1080P。"
-                        )
-                        .font(.animerepBody(size: AnimerepTokens.size13))
-                        .foregroundColor(.secondary)
                     }
                     .padding(.vertical, 8)
                 }

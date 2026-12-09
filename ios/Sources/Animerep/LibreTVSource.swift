@@ -351,16 +351,17 @@ enum LibreTVSource {
 
 // MARK: - 模型
 
-/// 影视源的提供方：CMS 源（用户自己填的苹果 CMS 地址）或橘子（橘汁 TV 私有接口）。
+/// 影视源的提供方：两条路（自定义地址，或默认路）。
 /// 详情页据此决定走哪套接口；搜索结果卡与跳转共用同一套 LibreTVVideo。
 enum LibreTVProvider: String, Hashable {
     case cms
     case juzi
 
+    /// 界面不显示提供方名字，这里只留内部区分用的叫法。
     var displayName: String {
         switch self {
-        case .cms: return "CMS 源"
-        case .juzi: return "橘子 4K"
+        case .cms: return "自定义源"
+        case .juzi: return "默认源"
         }
     }
 }
@@ -374,7 +375,7 @@ struct LibreTVVideo: Identifiable, Hashable {
     let area: String?
     let typeName: String?
     let remarks: String?
-    /// 提供方（默认 CMS，旧调用点不用改；橘子搜索结果填 .juzi）。
+    /// 提供方（默认第一条路，旧调用点不用改；默认路搜索结果填 .juzi）。
     let provider: LibreTVProvider
 
     init(

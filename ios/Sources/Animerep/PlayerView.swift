@@ -76,11 +76,15 @@ final class PlayerSession: ObservableObject {
     /// 直连模式（PlayerView 据此藏起“收藏/下载”——影视源的片子不在
     /// 动漫共和国体系里，那两个按钮调动漫接口只会报错）。
     var isDirectMode = false
+    /// 默认路已解析出的分集地址（含线路名）：token 有时效，
+    /// 换线重试时要知道缓存地址属于哪条线路，才能把它记进失败集合。
+    private var juziResolvedByPart: [String: JuziResolved] = [:]
 
     /// 直连点播：episodes 是详情里解析出的（集名，分集直链）。
     func playDirect(episodes: [LibreTVEpisode], part: String) async {
         guard !episodes.isEmpty else { return }
         juziEpisodeResolver = nil
+        juziResolvedByPart = [:]
         group = PlayGroup(
             play: "libretv-direct", play_zh: "影视源",
             single_clarity_display: nil, oid: nil, part: episodes.map(\.name))
@@ -93,19 +97,33 @@ final class PlayerSession: ObservableObject {
         await loadPart(part)
     }
 
-    /// 橘子直连点播：分集地址不在 map 里（token 有时效，每集现解析），
+    /// 默认路直连点播：分集地址不在 map 里（token 有时效，每集现解析），
     /// 切集/重播时走 juziEpisodeResolver 实时解析，解析出的地址缓存进 map。
     /// 与 playDirect 同样走 VLC 直连，不走 /app/video/play、不拉弹幕、
     /// 不上报服务端历史。4K 是 HEVC 3840x1632，苹果全栈拒收，只靠 VLC 软解
     ///（和动漫共和国 162 集 4K 同一处理）；不要改成 AVPlayer。
-    var juziEpisodeResolver: ((String) async -> String?)?
+    ///
+    /// resolver 的第二个参数是已试过且播不了的线路集合：解析时跳过它们，
+    /// 换线不再试同一条死线。返回解析成功的线路（含地址与线路名）。
+    var juziEpisodeResolver: ((String, Set<String>) async -> JuziResolved?)?
+    /// 当前在播的线路（换线重试时把它记进失败集合）。
+    var juziCurrentSource: String?
+    /// 本集已试过且播不了的线路（解析失败、探活失败、播放失败都记进来）。
+    var juziFailedSources: Set<String> = []
+    /// 直连换线时通知详情页更新“正在播”的线路名。
+    var onDirectLineChanged: ((JuziResolved) -> Void)?
+    /// load 世代：看门狗只认最新一次 load，旧的超时不触发换线。
+    private var loadGeneration = 0
 
-    /// 橘子点播：episodes 是全部集名（详情里拿到的集号），part 是当前集。
-    func playJuzi(episodes: [String], part: String, resolver: @escaping (String) async -> String?) async {
+    /// 默认路点播：episodes 是全部集名（详情里拿到的集号），part 是当前集。
+    func playJuzi(episodes: [String], part: String, resolver: @escaping (String, Set<String>) async -> JuziResolved?) async {
         guard !episodes.isEmpty else { return }
         juziEpisodeResolver = resolver
+        juziFailedSources = []
+        juziCurrentSource = nil
+        juziResolvedByPart = [:]
         group = PlayGroup(
-            play: "juzi-4k", play_zh: "橘子 4K",
+            play: "juzi-4k", play_zh: "影视",
             single_clarity_display: nil, oid: nil, part: episodes)
         directURLsByPart = [:]
         isDirectMode = true
@@ -128,6 +146,8 @@ final class PlayerSession: ObservableObject {
         resolved = []
         selectedQuality = nil
         failedQualityIds = []
+        juziFailedSources = []
+        juziCurrentSource = nil
         errorMessage = nil
         isResolving = true
         currentPart = part
@@ -137,13 +157,22 @@ final class PlayerSession: ObservableObject {
         danmuEngine.reset()
         do {
             // 直连模式：分集地址就是现成的直链，直接播，不解析、不拉弹幕。
-            // 橘子模式：map 里没有时走 juziEpisodeResolver 实时解析
+            // 默认路模式：map 里没有时走 juziEpisodeResolver 实时解析
             //（token 有时效，每集现解析）；解析失败留报错，不回落动漫接口。
             if isDirectMode {
                 var directURL = directURLsByPart[part]
+                var directSource: String?
+                if let cached = juziResolvedByPart[part] {
+                    directURL = cached.url
+                    directSource = cached.source
+                }
                 if directURL == nil, let resolver = juziEpisodeResolver {
-                    directURL = await resolver(part)
-                    if let url = directURL { directURLsByPart[part] = url }
+                    if let resolved = await resolver(part, juziFailedSources) {
+                        directURL = resolved.url
+                        directSource = resolved.source
+                        directURLsByPart[part] = resolved.url
+                        juziResolvedByPart[part] = resolved
+                    }
                 }
                 if let directURL {
                     let item = ResolvedURL(
@@ -151,8 +180,13 @@ final class PlayerSession: ObservableObject {
                         bitrate: nil, width: nil, height: nil)
                     resolved = [item]
                     selectedQuality = item
+                    juziCurrentSource = directSource
+                    loadGeneration += 1
                     player.load(urlString: directURL, startTime: resumeFrom)
                     isResolving = false
+                    if directSource != nil {
+                        startDirectWatchdog(generation: loadGeneration, part: part)
+                    }
                     return
                 }
                 if juziEpisodeResolver != nil {
@@ -247,7 +281,13 @@ final class PlayerSession: ObservableObject {
 
     /// 播放失败自动降清晰度：当前清晰度记失败，自动试下一条未失败的；
     /// 都失败才留报错页（不再只显示一个“重试”）。
+    /// 直连模式没有多清晰度：当前线路记失败，带着已试线路集合重新解析
+    /// 下一条换线；全部线路试完才留“没有可播的线路”报错。
     private func handlePlaybackError() {
+        if isDirectMode, juziEpisodeResolver != nil {
+            Task { await retryDirectLine() }
+            return
+        }
         guard let current = selectedQuality,
               !failedQualityIds.contains(current.id),
               !resolved.isEmpty
@@ -258,6 +298,64 @@ final class PlayerSession: ObservableObject {
         guard let next = bestQuality(from: remaining) else { return }
         showToast("当前清晰度无法播放，已切换到\(next.name)")
         Task { await switchQuality(next) }
+    }
+
+    /// 直连换线：当前线路记失败，删掉本集缓存的死地址，重新解析下一条。
+    /// 解析出新线路就直接播并更新“正在播”；没有可播的线路才报错。
+    private func retryDirectLine() async {
+        guard isDirectMode, let resolver = juziEpisodeResolver,
+              let failed = juziCurrentSource,
+              !juziFailedSources.contains(failed)
+        else { return }
+        juziFailedSources.insert(failed)
+        directURLsByPart.removeValue(forKey: currentPart)
+        juziResolvedByPart.removeValue(forKey: currentPart)
+        isResolving = true
+        errorMessage = nil
+        guard let next = await resolver(currentPart, juziFailedSources) else {
+            isResolving = false
+            errorMessage = "该集没有可播的线路，换条线路或稍后重试"
+            return
+        }
+        juziCurrentSource = next.source
+        showToast("当前线路无法播放，已切换线路")
+        await MainActor.run { self.onDirectLineChanged?(next) }
+        loadDirectURL(next)
+    }
+
+    /// 直连换线后直接播新地址（不走 loadPart，不清失败集合）。
+    private func loadDirectURL(_ line: JuziResolved) {
+        let urlString = line.url
+        juziResolvedByPart[currentPart] = line
+        directURLsByPart[currentPart] = urlString
+        let item = ResolvedURL(
+            url: urlString, name: "默认", type: "hls",
+            bitrate: nil, width: nil, height: nil)
+        resolved = [item]
+        selectedQuality = item
+        loadGeneration += 1
+        player.load(urlString: urlString, startTime: 0)
+        isResolving = false
+        startDirectWatchdog(generation: loadGeneration, part: currentPart)
+    }
+
+    /// 直连看门狗：load 后 10 秒还没进播放、时长一直是 0、不在缓冲，
+    /// 就当这条线路播不了，触发一次换线。只认最新一次 load，
+    /// 集数变了或已经在播就不触发。
+    private func startDirectWatchdog(generation: Int, part: String) {
+        Task {
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            await MainActor.run { [weak self] in
+                guard let self, self.loadGeneration == generation,
+                      self.currentPart == part,
+                      self.isDirectMode, self.juziEpisodeResolver != nil,
+                      !self.player.isPlaying, !self.player.isBuffering,
+                      self.player.progress.duration == 0,
+                      self.errorMessage == nil, self.player.errorMessage == nil
+                else { return }
+                Task { await self.retryDirectLine() }
+            }
+        }
     }
 
     // MARK: - 弹幕
