@@ -393,11 +393,15 @@ struct LibreTVVideo: Identifiable, Hashable {
     let remarks: String?
     /// 提供方（默认第一条路，旧调用点不用改；默认路搜索结果填 .juzi）。
     let provider: LibreTVProvider
+    /// 服务端给的分类字段（默认路字段 9：电影 20、电视剧 21、动漫 23、
+    /// 短剧 24；另一条路没有，留 nil，电影改按 typeName 含“电影”认）。
+    /// 详情页靠它认电影：电影只显示一个“播放”按钮，不显示选集网格。
+    let cateType: Int?
 
     init(
         vodId: String, name: String, pic: String? = nil, year: String? = nil,
         area: String? = nil, typeName: String? = nil, remarks: String? = nil,
-        provider: LibreTVProvider = .cms
+        provider: LibreTVProvider = .cms, cateType: Int? = nil
     ) {
         self.vodId = vodId
         self.name = name
@@ -407,6 +411,7 @@ struct LibreTVVideo: Identifiable, Hashable {
         self.typeName = typeName
         self.remarks = remarks
         self.provider = provider
+        self.cateType = cateType
     }
 
     var id: String { vodId }

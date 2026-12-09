@@ -86,7 +86,7 @@ enum LocalHistoryStore {
     }
 
     static func save(_ item: LocalHistoryItem) {
-        var items = load().filter { $0.vid != item.vid || $0.part != item.part }
+        var items = load().filter { $0.historyKey != item.historyKey }
         items.insert(item, at: 0)
         if items.count > maxItems { items = Array(items.prefix(maxItems)) }
         if let data = try? JSONEncoder().encode(items) {
@@ -96,6 +96,15 @@ enum LocalHistoryStore {
 
     static func delete(vid: Int, part: String) {
         let items = load().filter { !($0.vid == vid && $0.part == part) }
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    /// 按条删（历史页左滑删除用）：影视的 vodId 可能是非数字字符串，
+    /// 按 vid+part 删会误删同名集，改按整条的去重键删。
+    static func delete(_ item: LocalHistoryItem) {
+        let items = load().filter { $0.historyKey != item.historyKey }
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: key)
         }

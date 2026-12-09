@@ -67,8 +67,9 @@ final class PlayerSession: ObservableObject {
     // MARK: - 影视源直连（LibreTV 个人版）
 
     /// 直连分集地址（已是 m3u8 直链）：不走 /app/video/play 解析、
-    /// 不拉弹幕、不上报服务端历史、不写本机历史。只在用户自己填了源、
-    /// 从影视搜索/目录点播时用；动漫共和国原有链路不受影响。
+    /// 不拉弹幕、不上报服务端历史；本机历史照写（saveLocalHistory）。
+    /// 只在用户自己填了源、从影视搜索/目录点播时用；
+    /// 动漫共和国原有链路不受影响。
     private var directURLsByPart: [String: String] = [:]
     /// 直连模式（PlayerView 据此藏起“收藏/下载”——影视源的片子不在
     /// 动漫共和国体系里，那两个按钮调动漫接口只会报错）。
@@ -97,11 +98,14 @@ final class PlayerSession: ObservableObject {
     /// 默认路直连点播：分集地址不在 map 里（token 有时效，每集现解析），
     /// 切集/重播时走 juziEpisodeResolver 实时解析，解析出的地址缓存进 map。
     /// 与 playDirect 同样走 VLC 直连，不走 /app/video/play、不拉弹幕、
-    /// 不上报服务端历史。4K 是 HEVC 3840x1632，苹果全栈拒收，只靠 VLC 软解
+    /// 不上报服务端历史；本机历史照写。4K 是 HEVC 3840x1632，苹果全栈拒收，只靠 VLC 软解
     ///（和动漫共和国 162 集 4K 同一处理）；不要改成 AVPlayer。
     ///
     /// resolver 的第二个参数是已试过且播不了的线路集合：解析时跳过它们，
     /// 换线不再试同一条死线。返回解析成功的线路（含地址与线路名）。
+    /// 详情页是哪个影视（LibreTVVideo）：直连写本机历史时用，
+    /// 历史页点按靠它回影视详情续播，不走动漫共和国详情。
+    var directVideo: LibreTVVideo?
     var juziEpisodeResolver: ((String, Set<String>) async -> JuziResolved?)?
     /// 当前在播的线路（换线重试时把它记进失败集合）。
     var juziCurrentSource: String?
@@ -184,6 +188,10 @@ final class PlayerSession: ObservableObject {
                     // 直连都启动看门狗：CMS 路 directSource 是 nil，
                     // 但拉不到流时一样会卡黑屏，一样要换线/报错。
                     startDirectWatchdog(generation: loadGeneration, part: part)
+                    // 直连也写本机历史：播过的电影/电视剧要在历史页里出现，
+                    // 点历史能回影视详情续播；只写本机，不上报服务端。
+                    saveLocalHistory()
+                    startLocalHistoryReporting()
                     return
                 }
                 if juziEpisodeResolver != nil {
@@ -429,21 +437,65 @@ final class PlayerSession: ObservableObject {
             vid: video.id, play: group.play, part: currentPart, timePoint: seconds)
     }
 
+    /// 本机历史定时落点（直连用）：每 30 秒把当前进度写进本机历史，
+    /// 历史页“看到 x:xx”才准，点历史续播才有位置。动漫走服务端上报，
+    /// 不用这个定时器；直连不上报服务端，只靠它更新时间点。
+    private var localHistoryTimer: Timer?
+
+    private func startLocalHistoryReporting() {
+        stopLocalHistoryReporting()
+        let timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            self?.saveLocalHistory()
+        }
+        localHistoryTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func stopLocalHistoryReporting() {
+        localHistoryTimer?.invalidate()
+        localHistoryTimer = nil
+    }
+
     private func saveLocalHistory() {
         guard let group else { return }
+        // 直连（影视）也写本机历史：directVideo 有就按影视存
+        //（provider + vodId 字符串，历史页点按靠它们回影视详情续播）；
+        // 没有就是动漫，按原来的 Video 存。只写本机，不上报服务端。
+        if let direct = directVideo {
+            LocalHistoryStore.save(LocalHistoryItem(
+                vid: direct.numericID,
+                name: direct.name,
+                pic: direct.pic,
+                play: group.play,
+                part: currentPart,
+                timePoint: Int(player.currentTime),
+                updatedAt: Date(),
+                providerRaw: direct.provider.rawValue,
+                vodId: direct.vodId,
+                typeName: direct.typeName,
+                cateType: direct.cateType
+            ))
+            return
+        }
         LocalHistoryStore.save(LocalHistoryItem(
             vid: video.id,
             name: video.name,
             pic: video.pic,
             play: group.play,
             part: currentPart,
-            timePoint: 0,
+            timePoint: Int(player.currentTime),
             updatedAt: Date()
         ))
     }
 
     /// 停播：离开详情页/关掉下载播放时调——暂停 + 最后上报一次进度。
     func stop() {
+        // 直连：退出时把最后进度落进本机历史（定时器 30 秒一记，
+        // 刚播几秒就退出的话，退出这一记才有时间点）。
+        if isDirectMode {
+            saveLocalHistory()
+            stopLocalHistoryReporting()
+        }
         Task { await reportProgress(final: true) }
         stopProgressReporting()
         player.pause()

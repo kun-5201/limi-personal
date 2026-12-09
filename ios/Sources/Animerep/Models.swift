@@ -290,4 +290,24 @@ struct LocalHistoryItem: Codable, Identifiable {
     let part: String
     let timePoint: Int
     let updatedAt: Date
+    /// 影视（直连）才有：提供方（"juzi"/"cms"）、源站字符串 id、
+    /// 类型名、分类字段。动漫（旧数据）全是 nil。
+    /// 历史页点按靠它们判断：影视回影视详情续播，动漫回动漫详情。
+    let providerRaw: String? = nil
+    let vodId: String? = nil
+    let typeName: String? = nil
+    let cateType: Int? = nil
+
+    /// 去重键：同一部片同一集只留最新一条。动漫（旧数据）按 vid 认，
+    /// 影视按 provider + vodId 认（CMS 的 vodId 可能是非数字字符串）。
+    var historyKey: String {
+        let provider = providerRaw ?? "animerep"
+        let id = vodId ?? "\(vid)"
+        return "\(provider)|\(id)|\(part)"
+    }
+
+    /// 是不是影视（直连）历史：provider 是 juzi/cms 的就是。
+    var isLibreTV: Bool {
+        providerRaw == "juzi" || providerRaw == "cms"
+    }
 }

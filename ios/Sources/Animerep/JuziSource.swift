@@ -825,8 +825,12 @@ enum JuziSource {
     /// 先 HEAD（带解析返回的请求头），HEAD 拿不到时退回 Range GET
     /// 只取前 1KB。只接受 2xx 且 Content-Type 是 m3u8 / 视频的，
     /// 网页 HTML、403、404、断连一律不接受——解析成功不等于能播。
+    /// 注意：有的站把 m3u8 的 Content-Type 标错（实测 4K-3 那条 HEAD
+    /// 回 image/png，但 body 开头就是 #EXTM3U，是真能播的播放列表），
+    /// 所以 HEAD 上类型不对时不要直接判死，退到 GET 再看 body：
+    /// body 是播放列表 / MP4 / TS 才算活，HTML / 真图片才算死。
     static func probeURL(_ urlString: String, headers: [String: String]) async -> Bool {
-        guard let url = URL(string: urlString) else { return false }
+        guard let url = sanitizedURL(urlString) else { return false }
         for method in ["HEAD", "GET"] {
             var request = URLRequest(
                 url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
@@ -841,23 +845,58 @@ enum JuziSource {
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
                 forHTTPHeaderField: "User-Agent")
             do {
-                let (_, response) = try await session.data(for: request)
+                let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse,
                     (200..<300).contains(http.statusCode)
                 else { continue }
                 let type = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-                if type.isEmpty { return true }
                 if type.contains("mpegurl") || type.contains("video/")
                     || type.contains("octet-stream")
                 {
                     return true
                 }
-                return false
+                if type.isEmpty { return true }
+                // 类型不对：HEAD 没 body，看不出名堂，退到 GET 再闻 body；
+                // GET 有 body 了，按内容判（播放列表 / MP4 / TS 算活）。
+                if method == "HEAD" { continue }
+                return looksLikePlayableBody(data)
             } catch {
                 continue
             }
         }
         return false
+    }
+
+    /// GET 到的 body 是不是能播的内容：m3u8 播放列表、MP4 文件头、TS 流
+    /// 都算活；HTML 错误页、真 PNG 图片都算死。
+    private static func looksLikePlayableBody(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        if data.starts(with: Data("#EXTM3U".utf8)) { return true }
+        if let text = String(data: data.prefix(1024), encoding: .utf8),
+            text.contains("#EXTINF")
+        {
+            return true
+        }
+        // MP4：4 字节长度后是 "ftyp"。
+        if data.count >= 8, data[4...7].elementsEqual(Data("ftyp".utf8)) {
+            return true
+        }
+        // MPEG-TS：以 0x47 同步字节开头（或前 1KB 里有成串的同步字节）。
+        if data.first == 0x47 { return true }
+        return false
+    }
+
+    /// 探活用 URL：地址里可能含中文等未编码字符（比如 B 蓝光的
+    /// “…/第01集/index.m3u8”），URL(string:) 建不出来时用
+    /// URLComponents 编一次 path 再建。
+    private static func sanitizedURL(_ urlString: String) -> URL? {
+        if let url = URL(string: urlString), url.scheme != nil, url.host != nil {
+            return url
+        }
+        guard var components = URLComponents(string: urlString) else { return nil }
+        components.percentEncodedPath = components.path
+            .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? components.path
+        return components.url
     }
 
     /// 某集按线路优先级逐条解析，直到拿到能拉到流的直链为止。
@@ -948,7 +987,8 @@ struct JuziVideo: Identifiable, Hashable {
             area: area,
             typeName: nil,
             remarks: remark,
-            provider: .juzi)
+            provider: .juzi,
+            cateType: cateType)
     }
 }
 

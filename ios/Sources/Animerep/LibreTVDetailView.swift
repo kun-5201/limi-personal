@@ -8,6 +8,11 @@ import SwiftUI
 /// 播放器形态与 DetailView 同一套（内嵌 PlayerView + 真转方向全屏）。
 struct LibreTVDetailView: View {
     let video: LibreTVVideo
+    /// 历史续播用：进页默认选中的集、续播时间点、进页自动播。
+    /// 只在历史页点按本机影视历史时传；首页/搜索进详情不传（默认 nil/0/false）。
+    let initialPart: String?
+    let resumeTime: Double
+    let autoPlay: Bool
 
     @StateObject private var playerSession: PlayerSession
     @State private var isPlayerFullscreen = false
@@ -16,6 +21,15 @@ struct LibreTVDetailView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var selectedPart: String?
+    /// 还没消费的续播时间点：起播那一刻才交给会话（loadPart 只消费一次），
+    /// 解析失败时清掉，别漏到下一次手动点播里。
+    @State private var pendingResumeTime: Double
+
+    /// 电影只有一集：默认路 cateType == 20，或另一条路 typeName 含“电影”。
+    /// 电影详情页只显示一个“播放”按钮，不显示“选集”标题和选集网格。
+    private var isMovie: Bool {
+        video.cateType == 20 || (video.typeName?.contains("电影") == true)
+    }
 
     /// 默认路详情（provider == .juzi 时用；另一条路走上面的 detail）。
     @State private var juziDetail: JuziDetail?
@@ -55,9 +69,16 @@ struct LibreTVDetailView: View {
         selectedPart ?? (isJuzi ? juziEpisodeNames.first : episodes.first?.name)
     }
 
-    init(video: LibreTVVideo) {
+    init(video: LibreTVVideo, initialPart: String? = nil, resumeTime: Double = 0, autoPlay: Bool = false) {
         self.video = video
-        self._playerSession = StateObject(wrappedValue: PlayerSession(video: video.toVideo()))
+        self.initialPart = initialPart
+        self.resumeTime = resumeTime
+        self.autoPlay = autoPlay
+        self._pendingResumeTime = State(initialValue: resumeTime)
+        let session = PlayerSession(video: video.toVideo())
+        // 直连写本机历史时用：历史页点按靠它回影视详情续播。
+        session.directVideo = video
+        self._playerSession = StateObject(wrappedValue: session)
     }
 
     var body: some View {
@@ -177,16 +198,19 @@ struct LibreTVDetailView: View {
     /// 点集先实时解析（token 有时效，每集现解析），解析成功才起播。
     private var juziEpisodeSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("选集")
-                    .font(.animerepDisplay(size: AnimerepTokens.size20, weight: .semibold))
-                    .foregroundColor(text)
-                Spacer()
-                Text("\(juziEpisodes.count) 集")
-                    .font(.animerepBody(size: AnimerepTokens.size13))
-                    .foregroundColor(text2)
+            // 电影只有一集：不显示“选集”标题和集数，只留一个“播放”按钮。
+            if !isMovie {
+                HStack {
+                    Text("选集")
+                        .font(.animerepDisplay(size: AnimerepTokens.size20, weight: .semibold))
+                        .foregroundColor(text)
+                    Spacer()
+                    Text("\(juziEpisodes.count) 集")
+                        .font(.animerepBody(size: AnimerepTokens.size13))
+                        .foregroundColor(text2)
+                }
+                .padding(.horizontal)
             }
-            .padding(.horizontal)
             Picker("线路", selection: $juziLineChoice) {
                 Text("自动").tag(JuziLineChoice.auto)
                 Text(JuziLineChoice.line("newxfyun").displayName).tag(JuziLineChoice.line("newxfyun"))
@@ -220,7 +244,7 @@ struct LibreTVDetailView: View {
                 } label: {
                     HStack {
                         Image(systemName: "play.fill")
-                        Text(currentPart == nil ? "播放" : "播放 \(currentPart!)")
+                        Text(isMovie ? "播放" : (currentPart == nil ? "播放" : "播放 \(currentPart!)"))
                     }
                     .font(.animerepBody(size: AnimerepTokens.size16, weight: .semibold))
                     .foregroundColor(.white)
@@ -230,50 +254,57 @@ struct LibreTVDetailView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal)
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5),
-                    spacing: 8
-                ) {
-                    ForEach(juziEpisodes, id: \.self) { episode in
-                        let name = JuziSource.episodeName(episode)
-                        let selected = selectedPart == name
-                            || (selectedPart == nil && name == juziEpisodeNames.first)
-                        Button {
-                            selectedPart = name
-                            playSelected()
-                        } label: {
-                            Text(name)
-                                .font(.animerepBody(size: AnimerepTokens.size14, weight: .semibold))
-                                .foregroundColor(selected ? accent : text)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(card, in: RoundedRectangle(cornerRadius: AnimerepTokens.radius10))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AnimerepTokens.radius10)
-                                        .stroke(selected ? accent : Color.clear, lineWidth: 1.5)
-                                )
+                // 电影不显示选集网格：点“播放”按集号顺序逐集试，
+                // 第一个能解析出可播线路的就播。
+                if !isMovie {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5),
+                        spacing: 8
+                    ) {
+                        ForEach(juziEpisodes, id: \.self) { episode in
+                            let name = JuziSource.episodeName(episode)
+                            let selected = selectedPart == name
+                                || (selectedPart == nil && name == juziEpisodeNames.first)
+                            Button {
+                                selectedPart = name
+                                playSelected()
+                            } label: {
+                                Text(name)
+                                    .font(.animerepBody(size: AnimerepTokens.size14, weight: .semibold))
+                                    .foregroundColor(selected ? accent : text)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(card, in: RoundedRectangle(cornerRadius: AnimerepTokens.radius10))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AnimerepTokens.radius10)
+                                            .stroke(selected ? accent : Color.clear, lineWidth: 1.5)
+                                    )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
+                    .padding(.horizontal)
                 }
-                .padding(.horizontal)
             }
         }
     }
 
     private var episodeSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("选集")
-                    .font(.animerepDisplay(size: AnimerepTokens.size20, weight: .semibold))
-                    .foregroundColor(text)
-                Spacer()
-                Text("\(episodes.count) 集")
-                    .font(.animerepBody(size: AnimerepTokens.size13))
-                    .foregroundColor(text2)
+            // 电影只有一集：不显示“选集”标题和集数，只留一个“播放”按钮。
+            if !isMovie {
+                HStack {
+                    Text("选集")
+                        .font(.animerepDisplay(size: AnimerepTokens.size20, weight: .semibold))
+                        .foregroundColor(text)
+                    Spacer()
+                    Text("\(episodes.count) 集")
+                        .font(.animerepBody(size: AnimerepTokens.size13))
+                        .foregroundColor(text2)
+                }
+                .padding(.horizontal)
             }
-            .padding(.horizontal)
             if !episodes.isEmpty {
                 // 一集的电影也有这个大按钮，点按直接播，不用再找选集格。
                 Button {
@@ -281,7 +312,7 @@ struct LibreTVDetailView: View {
                 } label: {
                     HStack {
                         Image(systemName: "play.fill")
-                        Text(currentPart == nil ? "播放" : "播放 \(currentPart!)")
+                        Text(isMovie ? "播放" : (currentPart == nil ? "播放" : "播放 \(currentPart!)"))
                     }
                     .font(.animerepBody(size: AnimerepTokens.size16, weight: .semibold))
                     .foregroundColor(.white)
@@ -291,33 +322,37 @@ struct LibreTVDetailView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal)
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5),
-                    spacing: 8
-                ) {
-                    ForEach(episodes, id: \.name) { episode in
-                        let selected = selectedPart == episode.name
-                            || (selectedPart == nil && episode.name == episodes.first?.name)
-                        Button {
-                            selectedPart = episode.name
-                            playSelected()
-                        } label: {
-                            Text(episode.name)
-                                .font(.animerepBody(size: AnimerepTokens.size14, weight: .semibold))
-                                .foregroundColor(selected ? accent : text)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(card, in: RoundedRectangle(cornerRadius: AnimerepTokens.radius10))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AnimerepTokens.radius10)
-                                        .stroke(selected ? accent : Color.clear, lineWidth: 1.5)
-                                )
+                // 电影不显示选集网格：只播第一集（服务端把电影拆成多段返回时，
+                // 播第一段，播不了走换线/报错，不让用户一集一集找）。
+                if !isMovie {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5),
+                        spacing: 8
+                    ) {
+                        ForEach(episodes, id: \.name) { episode in
+                            let selected = selectedPart == episode.name
+                                || (selectedPart == nil && episode.name == episodes.first?.name)
+                            Button {
+                                selectedPart = episode.name
+                                playSelected()
+                            } label: {
+                                Text(episode.name)
+                                    .font(.animerepBody(size: AnimerepTokens.size14, weight: .semibold))
+                                    .foregroundColor(selected ? accent : text)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(card, in: RoundedRectangle(cornerRadius: AnimerepTokens.radius10))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AnimerepTokens.radius10)
+                                            .stroke(selected ? accent : Color.clear, lineWidth: 1.5)
+                                    )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
+                    .padding(.horizontal)
                 }
-                .padding(.horizontal)
             }
         }
     }
@@ -357,6 +392,13 @@ struct LibreTVDetailView: View {
             }
         }
         isLoading = false
+        // 历史续播：进页默认选中历史记的那一集，自动播起来。
+        if let initialPart, errorMessage == nil {
+            selectedPart = initialPart
+        }
+        if autoPlay, errorMessage == nil {
+            playSelected()
+        }
     }
 
     /// 点播：在内嵌播放器里播，停留在详情页，不跳页。
@@ -367,6 +409,9 @@ struct LibreTVDetailView: View {
         }
         guard let detail, let part = currentPart else { return }
         selectedPart = part
+        // 历史续播的时间点：起播这一刻才交给会话，loadPart 只消费一次。
+        playerSession.pendingStartTime = pendingResumeTime
+        pendingResumeTime = 0
         Task { await playerSession.playDirect(episodes: detail.episodes, part: part) }
     }
 
@@ -375,6 +420,9 @@ struct LibreTVDetailView: View {
     /// 接受前先探活）；解析成功后走 VLC 直连播，全屏切集时再实时解析该集。
     /// 播放中某条线路播不了，会话会带着已试线路集合重新解析下一条，
     /// 换线后这里更新“正在播”的线路名。
+    /// 电影只有一集：服务端可能把一部电影拆成第 1/2/3 集返回（比如
+    /// 龙的传人），点“播放”按集号顺序逐集试，第一个能解析出可播线路的
+    /// 就播；电视剧只试当前选中的那一集。
     private func playJuziSelected() {
         guard let detail = juziDetail, let part = currentPart,
             let episode = JuziSource.episodeNumber(fromName: part)
@@ -383,12 +431,23 @@ struct LibreTVDetailView: View {
         juziResolving = true
         juziResolveError = nil
         let choice = juziLineChoice
+        let candidates = isMovie ? juziEpisodes : [episode]
         Task {
-            let resolved = await JuziSource.resolveEpisode(
-                detail: detail, episode: episode, preferredLine: choice)
+            var resolved: JuziResolved?
+            var resolvedName = part
+            for candidate in candidates {
+                if let hit = await JuziSource.resolveEpisode(
+                    detail: detail, episode: candidate, preferredLine: choice)
+                {
+                    resolved = hit
+                    resolvedName = JuziSource.episodeName(candidate)
+                    break
+                }
+            }
             if let resolved {
                 await MainActor.run {
                     juziResolving = false
+                    selectedPart = resolvedName
                     juziPlayingLine = resolved.displayLineName
                 }
                 let names = detail.episodes.map { JuziSource.episodeName($0) }
@@ -400,8 +459,11 @@ struct LibreTVDetailView: View {
                 // 不再对同一集解析第二次（两次解析浪费一次请求，token 还可能变）。
                 // 切集 / 换线时解析器再按正常流程实时解析。
                 var firstResolved: JuziResolved? = resolved
-                await playerSession.playJuzi(episodes: names, part: part) { name, excluding in
-                    if excluding.isEmpty, name == part, let cached = firstResolved {
+                // 历史续播的时间点：起播这一刻才交给会话，loadPart 只消费一次。
+                playerSession.pendingStartTime = pendingResumeTime
+                pendingResumeTime = 0
+                await playerSession.playJuzi(episodes: names, part: resolvedName) { name, excluding in
+                    if excluding.isEmpty, name == resolvedName, let cached = firstResolved {
                         firstResolved = nil
                         return cached
                     }
@@ -412,6 +474,7 @@ struct LibreTVDetailView: View {
             } else {
                 await MainActor.run {
                     juziResolving = false
+                    playerSession.pendingStartTime = 0
                     juziResolveError = "该集没有可播的线路，换条线路或稍后重试"
                 }
             }

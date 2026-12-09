@@ -10,6 +10,18 @@ struct HistoryPlayTarget: Identifiable, Hashable {
     let resumeTime: Int
 }
 
+/// 本机影视历史行的导航目标：进影视详情页（LibreTVDetailView），
+/// 不是动漫共和国详情页；默认选中历史记的那一集并从该时间点续播。
+/// 之前本地历史不管动漫还是影视都走 HistoryPlayTarget 进动漫详情，
+/// 影视的 id 在动漫体系里根本不存在，点按看到的就是动漫共和国的数据、
+/// 播不了——这就是错路由，修掉。
+struct HistoryLibreTVTarget: Identifiable, Hashable {
+    let id = UUID()
+    let video: LibreTVVideo
+    let part: String?
+    let resumeTime: Int
+}
+
 struct HistoryView: View {
     @StateObject private var api = APIClient.shared
     @State private var serverItems: [HistoryItem] = []
@@ -63,7 +75,21 @@ struct HistoryView: View {
                     autoPlay: true
                 )
             }
+            .navigationDestination(for: HistoryLibreTVTarget.self) { target in
+                LibreTVDetailView(
+                    video: target.video,
+                    initialPart: target.part,
+                    resumeTime: Double(target.resumeTime),
+                    autoPlay: true
+                )
+            }
         }
+    }
+
+    /// 本机影视历史（直连播过的电影/电视剧）：登录时也显示在服务端
+    /// 历史上面，点按回影视详情续播；只写本机，不动服务端历史。
+    private var directLocalItems: [LocalHistoryItem] {
+        localItems.filter(\.isLibreTV)
     }
 
     private var serverList: some View {
@@ -83,10 +109,36 @@ struct HistoryView: View {
                         .glassPill()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if serverItems.isEmpty {
+            } else if serverItems.isEmpty, directLocalItems.isEmpty {
                 emptyView(text: "暂无观看历史")
             } else {
                 List {
+                    if !directLocalItems.isEmpty {
+                        Section("本机影视") {
+                            ForEach(directLocalItems) { item in
+                                historyRow(
+                                    name: item.name,
+                                    pic: item.pic,
+                                    part: item.part,
+                                    timePoint: item.timePoint
+                                )
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if let target = libreTVTarget(for: item) {
+                                        navPath.append(target)
+                                    }
+                                }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    Button(role: .destructive) {
+                                        LocalHistoryStore.delete(item)
+                                        localItems = LocalHistoryStore.load()
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ForEach(serverItems, id: \.itemId) { item in
                         historyRow(
                             name: item.videoName.isEmpty ? "未知视频" : item.videoName,
@@ -149,11 +201,16 @@ struct HistoryView: View {
                         )
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            navPath.append(localTarget(for: item))
+                            // 影视历史回影视详情续播，动漫历史回动漫详情。
+                            if let target = libreTVTarget(for: item) {
+                                navPath.append(target)
+                            } else {
+                                navPath.append(localTarget(for: item))
+                            }
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button(role: .destructive) {
-                                LocalHistoryStore.delete(vid: item.vid, part: item.part)
+                                LocalHistoryStore.delete(item)
                                 localItems = LocalHistoryStore.load()
                             } label: {
                                 Label("删除", systemImage: "trash")
@@ -224,6 +281,20 @@ struct HistoryView: View {
             resumeTime: item.time_point ?? 0)
     }
 
+    /// 本机影视历史行 → 导航目标：按存的 provider/vodId 拼回
+    /// LibreTVVideo，进影视详情页续播。不是影视（旧动漫数据）回 nil，
+    /// 调用方走原来的 HistoryPlayTarget 进动漫详情。
+    private func libreTVTarget(for item: LocalHistoryItem) -> HistoryLibreTVTarget? {
+        guard item.isLibreTV, let vodId = item.vodId else { return nil }
+        let provider = LibreTVProvider(rawValue: item.providerRaw ?? "") ?? .juzi
+        return HistoryLibreTVTarget(
+            video: LibreTVVideo(
+                vodId: vodId, name: item.name, pic: item.pic,
+                typeName: item.typeName, provider: provider, cateType: item.cateType),
+            part: item.part.isEmpty ? nil : item.part,
+            resumeTime: item.timePoint)
+    }
+
     /// 本机历史行 → 导航目标：用 vid / name / pic 构造最小 Video 进详情页。
     private func localTarget(for item: LocalHistoryItem) -> HistoryPlayTarget {
         HistoryPlayTarget(
@@ -272,19 +343,19 @@ struct HistoryView: View {
     }
 
     private func load() async {
-        if api.isLoggedIn {
-            isLoading = true
-            errorMessage = nil
-            do {
-                serverItems = try await api.historyList(limit: pageSize, page: 1)
-                page = 1
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isLoading = false
-        } else {
-            localItems = LocalHistoryStore.load()
+        // 本机历史不管登不登录都加载：登录时本机影视那一段也要显示在
+        // 服务端历史上面；未登录时整页就是本机历史。
+        localItems = LocalHistoryStore.load()
+        guard api.isLoggedIn else { return }
+        isLoading = true
+        errorMessage = nil
+        do {
+            serverItems = try await api.historyList(limit: pageSize, page: 1)
+            page = 1
+        } catch {
+            errorMessage = error.localizedDescription
         }
+        isLoading = false
     }
 
     private func deleteItem(_ item: HistoryItem) async {
