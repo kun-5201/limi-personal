@@ -293,10 +293,33 @@ struct LocalHistoryItem: Codable, Identifiable {
     /// 影视（直连）才有：提供方（"juzi"/"cms"）、源站字符串 id、
     /// 类型名、分类字段。动漫（旧数据）全是 nil。
     /// 历史页点按靠它们判断：影视回影视详情续播，动漫回动漫详情。
-    let providerRaw: String? = nil
-    let vodId: String? = nil
-    let typeName: String? = nil
-    let cateType: Int? = nil
+    /// 必须是 var：let 带默认值时合成 Decodable 不解码它（编译警告），
+    /// 存盘的历史读回来会丢 provider，历史页就认不出影视。
+    var providerRaw: String? = nil
+    var vodId: String? = nil
+    var typeName: String? = nil
+    var cateType: Int? = nil
+
+    /// 显式 init：带默认值的属性不进合成 memberwise init，
+    /// 不写这个 PlayerView 直连分支的 11 参调用编不过。
+    init(
+        vid: Int, name: String, pic: String?, play: String, part: String,
+        timePoint: Int, updatedAt: Date,
+        providerRaw: String? = nil, vodId: String? = nil,
+        typeName: String? = nil, cateType: Int? = nil
+    ) {
+        self.vid = vid
+        self.name = name
+        self.pic = pic
+        self.play = play
+        self.part = part
+        self.timePoint = timePoint
+        self.updatedAt = updatedAt
+        self.providerRaw = providerRaw
+        self.vodId = vodId
+        self.typeName = typeName
+        self.cateType = cateType
+    }
 
     /// 去重键：同一部片同一集只留最新一条。动漫（旧数据）按 vid 认，
     /// 影视按 provider + vodId 认（CMS 的 vodId 可能是非数字字符串）。
