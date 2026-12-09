@@ -149,6 +149,15 @@ struct MineView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
+
+                // 版本号：从 Bundle 读，不写死，跟着 project.yml 走。
+                Section {
+                    Text(appVersionText)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .listRowBackground(Color.clear)
+                }
             }
             .navigationTitle("我的")
             .sheet(isPresented: $showLogin) {
@@ -191,6 +200,15 @@ struct MineView: View {
                 }
             }
         }
+    }
+
+    /// 版本号显示：从 Bundle 读 CFBundleShortVersionString 和
+    /// CFBundleVersion，不写死，跟着 project.yml 走。
+    /// 格式如“limi 1.0.14（build 14）”。
+    private var appVersionText: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "limi \(version)（build \(build)）"
     }
 
     /// 保存影视源地址：空输入即清除；地址无效（不是 http(s) 开头）
