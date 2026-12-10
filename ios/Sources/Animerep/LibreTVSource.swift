@@ -9,7 +9,12 @@ import Foundation
 ///
 /// 内置源（v1.0.24：75 条全删，只留截图“普通线路”里的 4 条
 /// CMS + 自营巨量 1 条，共 5 条：魔都、电影天堂、360资源、ikun、
-/// 自营（api.juliang.live）。魔都默认首选（实测《空枪》1920×800）。
+/// 自营（api.juliang.live）。v1.0.25：新扫出的 7 个 CMS 里 6 条
+/// 加进来（豪华、优质、金鹰、新浪、U酷、速播），共 11 条；
+/// 新扫出的 iKun 就是已有的 ikun（同一地址
+/// https://ikunzyapi.com/api.php/provide/vod），不重复加；
+/// 新浪旧版里出现过、但当前 5 条里没有，这次加回来。
+/// 魔都默认首选（实测《空枪》1920×800）。
 /// 源全埋进软件、界面上一个源都不显示（“我的”页不列源清单、
 /// 不显示当前源，播放页“更多”里没有“当前源”，历史里不显示源名）；
 /// 源的内部逻辑保留：内置源全在、默认魔都、电影电视剧按画质梯子
@@ -25,14 +30,21 @@ enum LibreTVSource {
         LibreTVSourceInfo(id: "zy360", name: "360资源", baseURL: "https://360zyzz.com/api.php/provide/vod"),
         LibreTVSourceInfo(id: "ikun", name: "iKun", baseURL: "https://ikunzyapi.com/api.php/provide/vod"),
         LibreTVSourceInfo(id: "juliang", name: "自营", baseURL: "https://api.juliang.live/api/provide/vod"),
+        LibreTVSourceInfo(id: "jinying", name: "金鹰", baseURL: "https://jyzyapi.com/provide/vod/from/jinyingyun/at/json"),
+        LibreTVSourceInfo(id: "haohua", name: "豪华", baseURL: "https://hhzyapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "youzhi", name: "优质", baseURL: "https://api.yzzy-api.com/inc/apijson.php"),
+        LibreTVSourceInfo(id: "xinlang", name: "新浪", baseURL: "https://api.xinlangapi.com/xinlangapi.php/provide/vod"),
+        LibreTVSourceInfo(id: "uku", name: "U酷", baseURL: "https://api.ukuapi88.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "subo", name: "速播", baseURL: "https://subocaiji.com/api.php/provide/vod"),
     ]
 
-    /// 回落搜索 / 画质梯子“其他源” rung 的优先顺序（5 条全在）。
+    /// 回落搜索 / 画质梯子“其他源” rung 的优先顺序（11 条全在）。
     static let fallbackSearchOrder: [String] = [
         "moduo", "dytt", "zy360", "ikun", "juliang",
+        "jinying", "haohua", "youzhi", "xinlang", "uku", "subo",
     ]
 
-    /// 不进回落搜索的内置源 id（v1.0.24：5 条全进回落，无例外）。
+    /// 不进回落搜索的内置源 id（v1.0.25：11 条全进回落，无例外）。
     static let searchIgnoredIDs: Set<String> = []
 
     /// 回落用的源：没被删的内置源（排除当前源与搜词被忽略的），

@@ -21,10 +21,9 @@ import Foundation
 ///
 /// v1.0.25：滑块加自动解（先自动、失败换新题最多 3 次、再失败弹
 /// v1.0.23 的手动页）；电影电视剧首页列表不动布局，只修电视剧
-/// 分类根节点（见 LibreTVSource.resolveCategoryIDs）。
-///
-/// 多多自建真 4K（HEVC 3840×1610）要 WASM 解码 + 限时 auth_key +
-/// AES-128，Swift 里实现 WASM 运行时不可行，不做。
+/// 分类根节点（见 LibreTVSource.resolveCategoryIDs）；多多 ZJ4K
+/// 自建真 4K 进 4K 梯队（见 DduoSource，签名已攻克、不用 WASM）；
+/// 内置 CMS 从 5 条加到 11 条（见 LibreTVSource.builtInSources）。
 ///
 /// 动漫走动漫共和国那路不变（这里只管电影电视剧）。
 /// 源名/源地址只在内部流转（换线、历史续播路由用），界面上不显示。
@@ -962,6 +961,7 @@ enum QilinResolver {
 /// 换线时跳过它、试下一 rung；解析失败的 rung 当次直接跳过。
 enum QualityLadder {
     static let lxyyID = "lxyy-4k"
+    static let dduoID = "dduo-zj4k"
     static let lxyy789ID = "lxyy-789"
     static let cmsDirectID = "cms-direct"
     static let parse937ID = "parse-937"
@@ -988,6 +988,19 @@ enum QualityLadder {
                 if let url = attempt.playbackURL {
                     return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
                 }
+            }
+        }
+
+        // 1b. 多多 ZJ4K 自建真 4K（HEVC 3840×1610/1616）。
+        // 4K 档内排在洛雪之后：实测《空枪》《南京照相馆》洛雪 B 站
+        // 码率更高（5.68/10.8Mbps，ZJ4K 约 2.9/4–9Mbps）；ZJ4K 是
+        // 洛雪没有这部片、或过不去（撞滑块、502）时的 4K 兜底。
+        // 解码失败/没这部片都回 nil，梯子继续往下走，不黑屏。
+        if !excluding.contains(dduoID) {
+            if let url = await DduoSource.resolve4K(
+                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+            {
+                return JuziResolved(url: url, source: dduoID, sourceCN: "4K", is4K: false)
             }
         }
 
@@ -1076,6 +1089,14 @@ enum QualityLadder {
                     return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
                 }
             }
+            if !excluding.contains(dduoID) {
+                group.addTask {
+                    guard let url = await DduoSource.resolve4K(
+                        title: title, year: year, partIndex: partIndex)
+                    else { return nil }
+                    return JuziResolved(url: url, source: dduoID, sourceCN: "4K", is4K: false)
+                }
+            }
             if !excluding.contains(lxyy789ID) {
                 group.addTask {
                     guard let url = await LxyySource.resolve789(
@@ -1109,13 +1130,13 @@ enum QualityLadder {
                 url: directEpisodes[partIndex].url,
                 source: cmsDirectID, sourceCN: "1080P", is4K: false))
         }
-        // 按梯子顺序排：4K → 789 → 直链 → 其他源 → 937 → 麒麟。
+        // 按梯子顺序排：4K（洛雪→ZJ4K）→ 789 → 直链 → 其他源 → 937 → 麒麟。
         let rank: [String: Int] = [
-            lxyyID: 0, lxyy789ID: 1, cmsDirectID: 2, parse937ID: 4, qilinID: 5,
+            lxyyID: 0, dduoID: 1, lxyy789ID: 2, cmsDirectID: 3, parse937ID: 5, qilinID: 6,
         ]
         func rankOf(_ item: JuziResolved) -> Int {
             if let r = rank[item.source] { return r }
-            if item.source.hasPrefix("cms-") { return 3 }
+            if item.source.hasPrefix("cms-") { return 4 }
             return 9
         }
         ordered.append(contentsOf: found)
@@ -1183,13 +1204,21 @@ enum QualityLadder {
     }
 
     /// Juzi 路（默认路）的前置 4K：线路选“自动”时先试洛雪 4K，
-    /// 没有/播不了再走 Juzi 自己的线路（含 4K-3）；手动选了线的尊重用户选择。
+    /// 没有/播不了再试多多 ZJ4K 4K，再没有才走 Juzi 自己的线路
+    ///（含 4K-3）；手动选了线的尊重用户选择。
     /// gate 出滑块时这里也弹验证页（用户点了播放、正等着播）。
     static func lxyyCandidate(title: String, year: String?, partIndex: Int) async -> JuziResolved? {
-        guard let attempt = await LxyySource.resolve4K(
+        if let attempt = await LxyySource.resolve4K(
             title: title, year: year, partIndex: partIndex, allowSliderPrompt: true),
             let url = attempt.playbackURL
-        else { return nil }
-        return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
+        {
+            return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
+        }
+        if let url = await DduoSource.resolve4K(
+            title: title, year: year, partIndex: partIndex)
+        {
+            return JuziResolved(url: url, source: dduoID, sourceCN: "4K", is4K: false)
+        }
+        return nil
     }
 }
