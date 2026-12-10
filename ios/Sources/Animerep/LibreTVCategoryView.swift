@@ -10,10 +10,10 @@ struct LibreTVCategoryView: View {
     let category: LibreTVCategory
 
     /// 影视源提供方（与搜索页共用同一选择，存在本机，
-    /// 界面上不显示选择器，默认走第一条路）。
-    @AppStorage("limi.libretv.provider") private var providerRaw = "juzi"
+    /// 界面上不显示选择器，默认走 CMS 路）。
+    @AppStorage("limi.libretv.provider") private var providerRaw = "cms"
     private var provider: LibreTVProvider {
-        LibreTVProvider(rawValue: providerRaw) ?? .juzi
+        LibreTVProvider(rawValue: providerRaw) ?? .cms
     }
 
     @State private var items: [LibreTVVideo] = []
@@ -29,7 +29,7 @@ struct LibreTVCategoryView: View {
     @State private var nextServerPage = 1
 
     private var hasSource: Bool {
-        provider == .juzi || LibreTVSource.configuredBaseURL != nil
+        provider == .juzi || !LibreTVSource.effectiveBaseURL.isEmpty
     }
 
     private let columns = [
@@ -107,13 +107,6 @@ struct LibreTVCategoryView: View {
                         ProgressView()
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
-                    }
-                    if !items.isEmpty, provider == .cms {
-                        Text("画质不保证 4K，多数源只有 1080P。")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.bottom, 8)
                     }
                 }
             }

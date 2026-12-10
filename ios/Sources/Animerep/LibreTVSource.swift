@@ -7,9 +7,15 @@ import Foundation
 /// 详情回 vod_play_url，格式是 $$$ 分线路、# 分集、$ 后是地址，
 /// 优先取含 .m3u8 的线路，兜底再从 vod_content 里提取 m3u8。
 ///
-/// 源地址由用户自己在“我的”页填写、只存本机 UserDefaults，
-/// 这里不写任何默认源、不写任何真实源域名。Base URL 为空时不请求。
+/// 内置默认源：如意（用户 2026-12-10 定要内置，取代 2026-12-09
+/// “不用焊死在软件里面”的决定）。没填源时默认用如意；用户自己在
+/// “我的”页填的源优先；清除后回内置如意。源地址只在运行时用，
+/// 界面不显示来源名。
 enum LibreTVSource {
+    /// 内置默认源（如意，苹果 CMS；实测最好：仙逆 170 集，
+    /// 第 1 集 1920x816 1080P m3u8 直链无加密）。
+    static let builtInBaseURL = "https://cj.rycjapi.com/api.php/provide/vod/"
+
     /// 本机存储键：只存用户自己填的源地址，不进代码、不进 Git。
     static let storeKey = "limi.libretv.baseURL"
 
@@ -55,11 +61,19 @@ enum LibreTVSource {
     }
 
     /// 用户已填的源地址（归一化后）；没填返回 nil。
+    /// 注意：这只是用户自己填的值，不是实际用的地址；
+    /// 实际用的地址看 effectiveBaseURL（没填时回内置如意）。
     static var configuredBaseURL: String? {
         guard let saved = UserDefaults.standard.string(forKey: storeKey),
             let normalized = normalizeBaseURL(saved)
         else { return nil }
         return normalized
+    }
+
+    /// 实际用的源地址：用户填的优先，没填用内置如意；永远非空。
+    /// 用户清除自己填的源后，这里回到内置如意，不会变回“没源”。
+    static var effectiveBaseURL: String {
+        configuredBaseURL ?? builtInBaseURL
     }
 
     static func saveBaseURL(_ raw: String) {
@@ -72,8 +86,9 @@ enum LibreTVSource {
     }
 
     private static func requireBaseURL() throws -> String {
-        guard let base = configuredBaseURL else { throw LibreTVError.noSourceConfigured }
-        return base
+        // 内置如意后永远有源：用户没填也回内置如意，不再抛 noSourceConfigured。
+        // 保留 throws 是为了不改所有调用点的 try，错误分支已走不到。
+        effectiveBaseURL
     }
 
     // MARK: - 通用请求

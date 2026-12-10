@@ -96,7 +96,8 @@ struct MineView: View {
                 }
 
                 // 影视源：用户自己粘贴源地址，只存本机 UserDefaults，
-                // 不上传、不分享、不写进代码。不填时影视搜索/目录不请求。
+                // 不上传、不分享、不写进代码。不填时用内置如意；
+                // 填了用填的；清除后回内置如意。输入框里显示实际用的源。
                 Section("影视源") {
                     TextField("粘贴源地址", text: $sourceInput)
                         .textInputAutocapitalization(.never)
@@ -188,7 +189,7 @@ struct MineView: View {
             .task {
                 // 只加载一次：进页重跑会盖掉用户刚贴的地址。
                 if !sourceLoaded {
-                    sourceInput = LibreTVSource.configuredBaseURL ?? ""
+                    sourceInput = LibreTVSource.effectiveBaseURL
                     sourceLoaded = true
                 }
                 if api.isLoggedIn, api.currentUser == nil {
@@ -207,9 +208,9 @@ struct MineView: View {
         return "limi \(version)（build \(build)）"
     }
 
-    /// 保存影视源地址：空输入即清除；地址无效（不是 http(s) 开头）
-    /// 时不存。点保存就是保存，不弹提示；输入框里留着保存后的地址，
-    /// 下次进页也还显示着。
+    /// 保存影视源地址：空输入即清除（清除后回内置源）；地址无效
+    ///（不是 http(s) 开头）时不存。点保存就是保存，不弹提示；
+    /// 输入框里留着保存后的地址，下次进页也还显示着。
     private func saveSource() {
         // 先收键盘：键盘未收时 List 里那一下点按可能只用来收键盘。
         sourceFieldFocused = false
@@ -220,13 +221,13 @@ struct MineView: View {
         }
         guard LibreTVSource.normalizeBaseURL(raw) != nil else { return }
         LibreTVSource.saveBaseURL(raw)
-        sourceInput = LibreTVSource.configuredBaseURL ?? raw
+        sourceInput = LibreTVSource.effectiveBaseURL
     }
 
     private func clearSource() {
         sourceFieldFocused = false
         LibreTVSource.clearBaseURL()
-        sourceInput = ""
+        sourceInput = LibreTVSource.effectiveBaseURL
     }
 
     private func avatarView(urlString: String?) -> some View {
