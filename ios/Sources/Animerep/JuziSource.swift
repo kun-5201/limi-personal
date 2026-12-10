@@ -935,6 +935,8 @@ enum JuziSource {
         var candidates: [(line: JuziLineVideo, parsed: JuziParsed)] = []
         for source in order where !excluding.contains(source) {
             guard let line = lines.first(where: { $0.source == source }) else { continue }
+            // 枪版不过自动取片：线路名带枪版标记的跳过（v1.0.23）。
+            guard !CamFilter.isCam(line.sourceCN) else { continue }
             guard let parsed = try? await parse(source: line.source, path: line.path),
                 parsed.playURL.hasPrefix("http://") || parsed.playURL.hasPrefix("https://")
             else { continue }

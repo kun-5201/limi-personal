@@ -83,6 +83,9 @@ final class PlayerSession: ObservableObject {
         guard !episodes.isEmpty else { return }
         juziEpisodeResolver = nil
         juziResolvedByPart = [:]
+        isQualityLadderMode = false
+        onlyCamAvailable = false
+        directQualityOptions = []
         group = PlayGroup(
             play: "libretv-direct", play_zh: "影视源",
             single_clarity_display: nil, oid: nil, part: episodes.map(\.name))
@@ -96,7 +99,7 @@ final class PlayerSession: ObservableObject {
     }
 
     /// 画质优先点播（v1.0.21，CMS 路）：不再固定播详情里那条直链，
-    /// 而是按 4K → 1080P 最高码率 → 普通 1080P/720P 的梯子取片，
+    /// 而是按 4K → 1080P 的梯子取片（v1.0.23 起 720P 不要），
     /// 每次取当前能拿到的最高画质；取不到高画质才回落，
     /// 全部试完才报“没有可播的线路”。
     /// 复用现有的解析器 + 看门狗 + 换线机制：梯子就是
@@ -117,6 +120,16 @@ final class PlayerSession: ObservableObject {
             single_clarity_display: nil, oid: nil, part: episodes.map(\.name))
         directURLsByPart = [:]
         isDirectMode = true
+        isQualityLadderMode = true
+        ladderEpisodes = episodes
+        ladderTitle = title
+        ladderYear = year
+        ladderSourceID = video.source?.id
+        qualityOptionsTask?.cancel()
+        qualityOptionsTask = nil
+        qualityOptionsLoadedForPart = nil
+        onlyCamAvailable = false
+        directQualityOptions = []
         let currentSourceID = video.source?.id
         juziEpisodeResolver = { partName, excluding in
             let partIndex = episodes.firstIndex(where: { $0.name == partName }) ?? 0
@@ -149,6 +162,126 @@ final class PlayerSession: ObservableObject {
     /// load 世代：看门狗只认最新一次 load，旧的超时不触发换线。
     private var loadGeneration = 0
 
+    // MARK: - 画质选择（v1.0.23，CMS 画质梯子模式）
+
+    /// 画质梯子模式（playBestQuality）：播放器“清晰度”面板列真实可播的
+    /// 档位（后台并行解析各 rung，同画质只留第一个），枪版不自动进。
+    var isQualityLadderMode = false
+    /// 梯子上下文（刷新画质选项用）：点播时那集的分集、标题、年份、源。
+    private var ladderEpisodes: [LibreTVEpisode] = []
+    private var ladderTitle = ""
+    private var ladderYear: String?
+    private var ladderSourceID: String?
+
+    /// 画质面板里的一档：label 是 4K / 1080P，枪版那档 label 是“枪版”。
+    struct DirectQualityOption: Identifiable, Hashable {
+        /// rung id（换线失败集合里记的就是它）。
+        let id: String
+        let label: String
+        let url: String
+        let isCam: Bool
+    }
+
+    @Published var directQualityOptions: [DirectQualityOption] = []
+    @Published var directQualityLoading = false
+    /// 只剩枪版：自动梯子全灭、探查只找到枪版。界面如实报“暂无非枪版线路”，
+    /// 画质面板里把枪版那条标明、让用户自己决定播不播，不自动播。
+    @Published var onlyCamAvailable = false
+    /// 已取过画质选项的（标题|集名）：切集才重新取；同一集不再重复解析。
+    private var qualityOptionsLoadedForPart: String?
+    private var qualityOptionsTask: Task<Void, Never>?
+
+    /// 刷新当前集的画质选项（后台并行解析各 rung，逐档发布；普通档一位
+    /// 都没有时再探查枪版）。起播后、切集后、打开画质面板时调；同一集
+    /// 只取一次；切集时旧任务取消、旧集结果不盖新集。
+    func refreshDirectQualityOptions() async {
+        guard isQualityLadderMode, !ladderTitle.isEmpty else { return }
+        let key = ladderTitle + "|" + currentPart
+        guard qualityOptionsLoadedForPart != key else { return }
+        qualityOptionsTask?.cancel()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await MainActor.run { self.directQualityLoading = true }
+            let partIndex = ladderEpisodes.firstIndex(where: { $0.name == currentPart }) ?? 0
+            let candidates = await QualityLadder.allCandidates(
+                title: ladderTitle, year: ladderYear, partIndex: partIndex,
+                directEpisodes: ladderEpisodes, currentSourceID: ladderSourceID,
+                excluding: juziFailedSources)
+            if Task.isCancelled { return }
+            var options = candidates.map { item in
+                DirectQualityOption(
+                    id: item.source, label: item.sourceCN, url: item.url, isCam: false)
+            }
+            // 当前在播的那 rung 要在选项里（比如麒麟兜底播起来时，面板里
+            // 没有它那档会找不到当前画质）；没有就按缓存地址补一条。
+            if let current = juziCurrentSource,
+               !options.contains(where: { $0.id == current }),
+               let cached = juziResolvedByPart[currentPart]
+            {
+                options.append(DirectQualityOption(
+                    id: current, label: cached.sourceCN, url: cached.url,
+                    isCam: cached.sourceCN == "枪版"))
+            }
+            var camFound: DirectQualityOption?
+            if options.isEmpty {
+                if let cam = await QualityLadder.camOnlyCandidate(
+                    title: ladderTitle, year: ladderYear, partIndex: partIndex,
+                    directEpisodes: ladderEpisodes, currentSourceID: ladderSourceID)
+                {
+                    camFound = DirectQualityOption(
+                        id: cam.source, label: "枪版", url: cam.url, isCam: true)
+                }
+                if Task.isCancelled { return }
+            }
+            await MainActor.run {
+                // 切集了：旧集的结果不盖新集。
+                guard self.ladderTitle + "|" + self.currentPart == key else { return }
+                self.directQualityOptions = options
+                self.onlyCamAvailable = camFound != nil
+                if let camFound {
+                    self.directQualityOptions = [camFound]
+                    // 播不起来才到这里：报错文案改成如实说没有非枪版线路。
+                    if self.errorMessage != nil {
+                        self.errorMessage = "该集暂无非枪版线路"
+                    }
+                }
+                self.qualityOptionsLoadedForPart = key
+                self.directQualityLoading = false
+                self.qualityOptionsTask = nil
+            }
+        }
+        qualityOptionsTask = task
+        await task.value
+    }
+
+    /// 手动切画质（画质面板点按）：换 VLC 地址，尽量保持当前播放位置；
+    /// 播不了时走原有换线（失败 rung 记进失败集合，自动试下一 rung）。
+    func switchDirectQuality(_ option: DirectQualityOption) async {
+        guard isQualityLadderMode else { return }
+        guard juziCurrentSource != option.id else { return }
+        let position = player.currentTime
+        juziCurrentSource = option.id
+        errorMessage = nil
+        let item = ResolvedURL(
+            url: option.url, name: option.label, type: "hls",
+            bitrate: nil, width: nil, height: nil)
+        resolved = [item]
+        selectedQuality = item
+        directURLsByPart[currentPart] = option.url
+        juziResolvedByPart[currentPart] = JuziResolved(
+            url: option.url, source: option.id, sourceCN: option.label, is4K: false)
+        loadGeneration += 1
+        player.load(urlString: option.url, startTime: position)
+        isResolving = false
+        startDirectWatchdog(generation: loadGeneration, part: currentPart)
+    }
+
+    /// 只剩枪版时用户自己点“播放枪版”：和手动切画质同一路，
+    /// 只是这一档是枪版（用户明确点的，不算自动播枪版）。
+    func playCamOption(_ option: DirectQualityOption) async {
+        await switchDirectQuality(option)
+    }
+
     /// 默认路点播：episodes 是全部集名（详情里拿到的集号），part 是当前集。
     func playJuzi(episodes: [String], part: String, resolver: @escaping (String, Set<String>) async -> JuziResolved?) async {
         guard !episodes.isEmpty else { return }
@@ -156,6 +289,9 @@ final class PlayerSession: ObservableObject {
         juziFailedSources = []
         juziCurrentSource = nil
         juziResolvedByPart = [:]
+        isQualityLadderMode = false
+        onlyCamAvailable = false
+        directQualityOptions = []
         group = PlayGroup(
             play: "juzi-4k", play_zh: "影视",
             single_clarity_display: nil, oid: nil, part: episodes)
@@ -196,21 +332,25 @@ final class PlayerSession: ObservableObject {
             if isDirectMode {
                 var directURL = directURLsByPart[part]
                 var directSource: String?
+                // 清晰度按钮显示真实档位（4K / 1080P），不再是“默认”。
+                var directLabel: String?
                 if let cached = juziResolvedByPart[part] {
                     directURL = cached.url
                     directSource = cached.source
+                    directLabel = cached.sourceCN
                 }
                 if directURL == nil, let resolver = juziEpisodeResolver {
                     if let resolved = await resolver(part, juziFailedSources) {
                         directURL = resolved.url
                         directSource = resolved.source
+                        directLabel = resolved.sourceCN
                         directURLsByPart[part] = resolved.url
                         juziResolvedByPart[part] = resolved
                     }
                 }
                 if let directURL {
                     let item = ResolvedURL(
-                        url: directURL, name: "默认", type: "hls",
+                        url: directURL, name: directLabel ?? "默认", type: "hls",
                         bitrate: nil, width: nil, height: nil)
                     resolved = [item]
                     selectedQuality = item
@@ -225,6 +365,7 @@ final class PlayerSession: ObservableObject {
                     // 点历史能回影视详情续播；只写本机，不上报服务端。
                     saveLocalHistory()
                     startLocalHistoryReporting()
+                    triggerQualityRefresh()
                     return
                 }
                 if juziEpisodeResolver != nil {
@@ -274,7 +415,15 @@ final class PlayerSession: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
+        // 梯子模式：起播/切集/换线后，后台刷新画质选项（同一集只取一次）。
+        triggerQualityRefresh()
         isResolving = false
+    }
+
+    /// 梯子模式才刷新画质选项（其他模式不用，后台跑、不挡播放）。
+    private func triggerQualityRefresh() {
+        guard isQualityLadderMode else { return }
+        Task { await refreshDirectQualityOptions() }
     }
 
     /// 切换画质：先取当前进度，再换源，进度保留。
@@ -381,7 +530,7 @@ final class PlayerSession: ObservableObject {
         juziResolvedByPart[currentPart] = line
         directURLsByPart[currentPart] = urlString
         let item = ResolvedURL(
-            url: urlString, name: "默认", type: "hls",
+            url: urlString, name: line.sourceCN, type: "hls",
             bitrate: nil, width: nil, height: nil)
         resolved = [item]
         selectedQuality = item
@@ -728,6 +877,13 @@ struct PlayerView: View {
                     Button("收藏") { Task { await toggleCollect() } }
                     Button("下载本集") { Task { await downloadCurrentPart() } }
                 }
+                // 梯子模式（影视）：更多菜单里也有“画质”入口，点开是画质面板。
+                if session.isDirectMode && session.isQualityLadderMode {
+                    Button("画质") {
+                        openPanel = .quality
+                        Task { await session.refreshDirectQualityOptions() }
+                    }
+                }
                 Button("复制标题") {
                     UIPasteboard.general.string = "\(session.video.name) - \(session.currentPart)"
                 }
@@ -839,6 +995,18 @@ struct PlayerView: View {
                 if let alternate = session.alternateQuality {
                     Button("换\(alternate.name)试试") {
                         Task { await session.switchQuality(alternate) }
+                    }
+                    .fontWeight(.semibold)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .glassButton()
+                }
+                // 只剩枪版：不自动播，按钮上明写“枪版”，用户自己点才播。
+                if session.onlyCamAvailable,
+                   let cam = session.directQualityOptions.first(where: { $0.isCam })
+                {
+                    Button("播放枪版") {
+                        Task { await session.playCamOption(cam) }
                     }
                     .fontWeight(.semibold)
                     .padding(.horizontal, 20)
@@ -971,18 +1139,18 @@ struct PlayerView: View {
                 // 覆盖层已删，改回跟原版一样藏在顶栏里；3.5 秒藏条时它
                 // 跟着藏，点画面叫出控制条时它跟着出来）。返回键无圆底、
                 // 无玻璃效果，只留白色 chevron（顶栏黑渐变罩保证可读）；
-                // 28×28、12pt：箭头与 15pt 标题的字形同高（字形实测约
-                // 16px 高，箭头 12pt 与之同高），垂直中心与标题字形中心
-                // 对齐；按钮 frame 保持 28，点按区不动。
+                // v1.0.23：点按区 44×44（iOS 最小点按尺寸）、图标 17pt，
+                // 比原来大一圈；按钮在 HStack 里垂直居中，图标中心与
+                // 标题字形中心对齐。
                 VStack {
                     HStack(spacing: 4) {
                         Button {
                             onClose?()
                         } label: {
                             Image(systemName: "chevron.left")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 17, weight: .semibold))
                                 .foregroundColor(.white)
-                                .frame(width: 28, height: 28)
+                                .frame(width: 44, height: 44)
                         }
                         .buttonStyle(.plain)
                         Text("\(session.video.name) - \(session.currentPart)")
@@ -1306,6 +1474,11 @@ struct PlayerView: View {
         case .parts:
             return AnyView(fullscreenPartSelector)
         case .quality:
+            // 梯子模式（影视）：画质面板列后台并行解析出的真实档位，
+            // 不是动漫那套解析出的多清晰度列表。
+            if session.isDirectMode && session.isQualityLadderMode {
+                return AnyView(directQualityPanel)
+            }
             return AnyView(
                 centerPanel(
                     title: "清晰度",
@@ -1342,6 +1515,61 @@ struct PlayerView: View {
                     resetHideBarsTimer()
                 }
             )
+        }
+    }
+
+    /// 画质面板（CMS 梯子模式）：列后台并行解析出的真实档位（4K / 1080P），
+    /// 有 4K 才列 4K，没有就不列，不编假档位；只剩枪版时只列
+    /// “枪版”那条（标明了，用户点才播）。点一档切过去，尽量保住进度。
+    private var directQualityPanel: some View {
+        VStack(spacing: 12) {
+            Text("画质")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(AnimerepTokens.accent)
+            if session.directQualityOptions.isEmpty {
+                Text(session.directQualityLoading ? "正在获取画质…" : "暂无可选画质")
+                    .font(.system(size: 15))
+                    .foregroundColor(Color.white.opacity(0.75))
+                    .padding(.vertical, 10)
+            } else {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 88), spacing: 10)], spacing: 10
+                ) {
+                    ForEach(session.directQualityOptions) { option in
+                        Button {
+                            openPanel = nil
+                            Task { await session.switchDirectQuality(option) }
+                        } label: {
+                            Text(option.label)
+                                .font(.system(size: 15))
+                                .foregroundColor(
+                                    option.id == session.juziCurrentSource
+                                        ? AnimerepTokens.accent : Color.white.opacity(0.92))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(Color.white.opacity(0.12))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .stroke(
+                                            option.id == session.juziCurrentSource
+                                                ? AnimerepTokens.accent : Color.clear,
+                                            lineWidth: 1.5)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(minWidth: 300, maxWidth: 420)
+        .glassCard(cornerRadius: 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .onAppear {
+            Task { await session.refreshDirectQualityOptions() }
         }
     }
 

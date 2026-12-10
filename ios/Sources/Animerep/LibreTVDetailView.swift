@@ -3,8 +3,8 @@ import SwiftUI
 /// 影视源详情页（个人版）：只展示 CMS 源给的信息 + 选集 + 现有 VLC 播放。
 ///
 /// 不走动漫共和国的详情/收藏/下载/弹幕/历史接口：播放用 PlayerSession 的
-/// 画质优先模式（playBestQuality），按 4K → 1080P 最高码率 → 普通
-/// 1080P/720P 的梯子取片；电影只有一集也能播（“播放”按钮 + 一格选集）。
+/// 画质优先模式（playBestQuality），按 4K → 1080P 的梯子取片（v1.0.23 起
+/// 720P 不要）；电影只有一集也能播（“播放”按钮 + 一格选集）。
 /// 播放器形态与 DetailView 同一套（内嵌 PlayerView + 真转方向全屏）。
 struct LibreTVDetailView: View {
     let video: LibreTVVideo

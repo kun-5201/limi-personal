@@ -7,6 +7,8 @@ import Foundation
 /// 1920×1080/2.11Mbps）→ 当前详情的 CMS 直链（1920×800 档）
 /// → 其他内置 CMS 源同标题 → 简云 → 麒麟；取不到高画质才回落，
 /// 全部试完才报“没有可播的线路”。
+/// v1.0.23：影视只留 4K 和 1080P，720P（简云 covip 线）不要，
+/// 不列、不自动播、不回落；没有 4K 也没有 1080P 才报没有可播线路。
 ///
 /// 多多自建真 4K（HEVC 3840×1610）要 WASM 解码 + 限时 auth_key +
 /// AES-128，Swift 里实现 WASM 运行时不可行，v1.0.21 不做，留下一版。
@@ -38,8 +40,44 @@ func withTimeout<T>(_ seconds: Double, _ operation: @escaping () async throws ->
     }
 }
 
+/// 枪版过滤（v1.0.23）：自动取片不播枪版。
+///
+/// 匹配规则（只认标记，不认单个字）：
+/// - “枪版”“抢先版”按词组匹配：《空枪》这种只带“枪”字的正常片名
+///   不含“枪版”二字，不受影响；
+/// - “HDTS”“HDTC”直接匹配；
+/// - “CAM”“TS”“TC”只认独立标记（前后都不是英文字母）：
+///   “CAM版”“TS-720P”“[TC]”算枪版，“Cameron”“Camera”“BTC”
+///   这种嵌在英文单词里的不算。
+enum CamFilter {
+    static func isCam(_ text: String) -> Bool {
+        if text.contains("枪版") || text.contains("抢先版") { return true }
+        let upper = text.uppercased()
+        if upper.contains("HDTS") || upper.contains("HDTC") { return true }
+        return hasToken(upper, token: "CAM")
+            || hasToken(upper, token: "TS")
+            || hasToken(upper, token: "TC")
+    }
+
+    /// 独立标记：token 前后都不是 A-Z（中文/数字/符号/边界都算分隔）。
+    private static func hasToken(_ upper: String, token: String) -> Bool {
+        var searchFrom = upper.startIndex
+        while let range = upper.range(of: token, range: searchFrom..<upper.endIndex) {
+            let beforeOK = range.lowerBound == upper.startIndex
+                || !upper[upper.index(before: range.lowerBound)].isLetter
+            let afterOK = range.upperBound == upper.endIndex
+                || !upper[range.upperBound].isLetter
+            if beforeOK && afterOK { return true }
+            searchFrom = range.upperBound
+        }
+        return false
+    }
+}
+
 /// 标题匹配：精确匹配优先（同名多条时优先同年份），其次前缀匹配；
 /// 解说/预告/花絮类排除（同名不同内容，播错比播不了更糟）。
+/// allowCam=false（默认）时枪版标题也排除：片名/备注里带枪版标记的
+/// 候选不进自动播放；allowCam=true 只在“只剩枪版”的探查里用。
 enum TitleMatch {
     static func normalized(_ s: String) -> String {
         s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -54,11 +92,16 @@ enum TitleMatch {
 
     static func pick<T>(
         _ items: [T], name: (T) -> String, year: (T) -> String?,
-        title: String, videoYear: String?
+        title: String, videoYear: String?,
+        allowCam: Bool = false,
+        remarks: (T) -> String? = { _ in nil }
     ) -> T? {
         let target = normalized(title)
         guard !target.isEmpty else { return nil }
-        let candidates = items.filter { !isExcluded(name($0)) }
+        let candidates = items.filter {
+            !isExcluded(name($0))
+                && (allowCam || (!CamFilter.isCam(name($0)) && !CamFilter.isCam(remarks($0) ?? "")))
+        }
         let exact = candidates.filter { normalized(name($0)) == target }
         if let y = videoYear, !y.isEmpty,
             let sameYear = exact.first(where: { year($0) == y })
@@ -148,11 +191,16 @@ enum LxyySource {
     }
 
     /// 4K 解析入口：整步 20 秒封顶，超时/无结果都回 nil（梯子继续往下走）。
-    static func resolve4K(title: String, year: String?, partIndex: Int) async -> LxyyAttempt? {
+    /// allowCam=false（默认）时片名带枪版标记的结果不取。
+    static func resolve4K(
+        title: String, year: String?, partIndex: Int, allowCam: Bool = false
+    ) async -> LxyyAttempt? {
         await withTimeout(20) {
             guard await ensureAccess() else { throw QualityError.notFound }
             let hits = try await search(title: title)
-            guard let hit = TitleMatch.pick(hits, name: \.name, year: \.year, title: title, videoYear: year)
+            guard let hit = TitleMatch.pick(
+                hits, name: \.name, year: \.year, title: title, videoYear: year,
+                allowCam: allowCam)
             else { throw QualityError.notFound }
             let groups = try await detail(id: hit.id)
             var platformURLs: [String] = []
@@ -425,10 +473,14 @@ enum PiankuSource {
         let name: String
     }
 
-    static func resolve(title: String, year: String?, partIndex: Int) async -> String? {
+    static func resolve(
+        title: String, year: String?, partIndex: Int, allowCam: Bool = false
+    ) async -> String? {
         await withTimeout(16) {
             let hits = try await search(title: title)
-            guard let hit = TitleMatch.pick(hits, name: { $0.name }, year: { _ in nil }, title: title, videoYear: year)
+            guard let hit = TitleMatch.pick(
+                hits, name: { $0.name }, year: { _ in nil }, title: title, videoYear: year,
+                allowCam: allowCam)
             else { throw QualityError.notFound }
             let nid = partIndex + 1
             // 先试 sid=2（本站固定线路顺序里备用线路通常是第 2 条）；
@@ -447,10 +499,14 @@ enum PiankuSource {
     }
 
     /// 平台原地址（sid=1 腾讯线 token 解出的 v.qq.com 等），留给麒麟 rung。
-    static func platformURLs(title: String, partIndex: Int) async -> [String] {
+    static func platformURLs(
+        title: String, partIndex: Int, allowCam: Bool = false
+    ) async -> [String] {
         await withTimeout(12) {
             let hits = try await search(title: title)
-            guard let hit = TitleMatch.pick(hits, name: \.name, year: { _ in nil }, title: title, videoYear: nil)
+            guard let hit = TitleMatch.pick(
+                hits, name: \.name, year: { _ in nil }, title: title, videoYear: nil,
+                allowCam: allowCam)
             else { throw QualityError.notFound }
             let url = try await entryTokenURL(id: hit.id, sid: 1, nid: partIndex + 1)
             guard url.contains("v.qq.com") || url.contains("youku.com")
@@ -551,7 +607,8 @@ enum PiankuSource {
 /// GET /api/play-url?vodId=&playFrom=<线路>&index= 现取 m3u8，
 /// 无登录、无 token。直链每次变、auth_key 短时效，须播前现取。
 /// 实测《空枪》最好的是 qq 线 1920×804（0.76Mbps）；bfzy 已死、
-/// jsm3u8 连不上，不试。covip 是芒果 1280×536，放最后。
+/// jsm3u8 连不上，不试。covip 是芒果 720P（1280×536），v1.0.23 起
+/// 影视只留 4K 和 1080P，720P 不试、不列、不回落。
 enum JianyunSource {
     static let base = "https://jisuzhuiju.com"
     private static let userAgent =
@@ -564,18 +621,25 @@ enum JianyunSource {
         return URLSession(configuration: config)
     }()
 
-    /// 线路按画质排：qq（1920×804）→ youku → qiyi → bilibili → covip（720P）。
-    static let linesInOrder = ["qq", "youku", "qiyi", "bilibili", "covip"]
+    /// 线路按画质排：qq（1920×804）→ youku → qiyi → bilibili。
+    /// covip 是芒果 720P，v1.0.23 起不要（影视只留 4K 和 1080P）。
+    static let linesInOrder = ["qq", "youku", "qiyi", "bilibili"]
 
     /// 一次搜索、按顺序试各线路，返回第一个解析出的（线路名，地址）；
     /// excluding 里是已试过且播不了的 rung id（"jianyun-<线路>"）。
+    /// allowCam=false（默认）时枪版标题不取；onlyCam=true 时只取枪版标题
+    ///（“只剩枪版”的探查用）。
     static func resolveAnyLine(
-        title: String, year: String?, partIndex: Int, excluding: Set<String>
+        title: String, year: String?, partIndex: Int, excluding: Set<String>,
+        allowCam: Bool = false, onlyCam: Bool = false
     ) async -> (line: String, url: String)? {
         await withTimeout(18) {
             let hits = try await search(title: title)
-            guard let hit = TitleMatch.pick(hits, name: { $0.name }, year: { _ in nil }, title: title, videoYear: year)
+            guard let hit = TitleMatch.pick(
+                hits, name: { $0.name }, year: { _ in nil }, title: title, videoYear: year,
+                allowCam: allowCam || onlyCam)
             else { throw QualityError.notFound }
+            guard !onlyCam || CamFilter.isCam(hit.name) else { throw QualityError.notFound }
             for line in linesInOrder where !excluding.contains("jianyun-" + line) {
                 if let url = try? await playURL(vodId: hit.id, line: line, index: partIndex + 1) {
                     return (line, url)
@@ -709,13 +773,15 @@ enum QualityLadder {
     static func nextCMSCandidate(
         title: String, year: String?, partIndex: Int,
         directEpisodes: [LibreTVEpisode], currentSourceID: String?,
-        excluding: Set<String>
+        excluding: Set<String>, allowCam: Bool = false
     ) async -> JuziResolved? {
         var platformURLs: [String] = []
 
         // 1. 洛雪TV Bilibili 真 4K（4096×1716）。
         if !excluding.contains(lxyyID) {
-            if let attempt = await LxyySource.resolve4K(title: title, year: year, partIndex: partIndex) {
+            if let attempt = await LxyySource.resolve4K(
+                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+            {
                 platformURLs = attempt.platformURLs
                 if let url = attempt.playbackURL {
                     return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
@@ -725,16 +791,24 @@ enum QualityLadder {
 
         // 2. 片库备用线（本批码率最高的 1080P：1920×1080/2.11Mbps）。
         if !excluding.contains(piankuID) {
-            if let url = await PiankuSource.resolve(title: title, year: year, partIndex: partIndex) {
+            if let url = await PiankuSource.resolve(
+                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+            {
                 return JuziResolved(url: url, source: piankuID, sourceCN: "1080P", is4K: false)
             }
             if platformURLs.isEmpty {
-                platformURLs = await PiankuSource.platformURLs(title: title, partIndex: partIndex)
+                platformURLs = await PiankuSource.platformURLs(
+                    title: title, partIndex: partIndex, allowCam: allowCam)
             }
         }
 
         // 3. 当前详情的 CMS 直链（1920×800 档）。
-        if !excluding.contains(cmsDirectID), partIndex < directEpisodes.count {
+        // 枪版不过自动梯子：当前这部片本身就是枪版标题/枪版集名时跳过，
+        // 由 camOnlyCandidate 探查后在画质里标明枪版、让用户自己决定。
+        if !excluding.contains(cmsDirectID), partIndex < directEpisodes.count,
+           allowCam || (!CamFilter.isCam(title)
+               && !CamFilter.isCam(directEpisodes[partIndex].name))
+        {
             return JuziResolved(
                 url: directEpisodes[partIndex].url,
                 source: cmsDirectID, sourceCN: "1080P", is4K: false)
@@ -745,7 +819,8 @@ enum QualityLadder {
             let rung = cmsOtherID(source.id)
             if excluding.contains(rung) { continue }
             if let url = await LibreTVSource.resolveEpisodeURL(
-                title: title, year: year, partIndex: partIndex, source: source)
+                title: title, year: year, partIndex: partIndex, source: source,
+                allowCam: allowCam)
             {
                 return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
             }
@@ -760,19 +835,21 @@ enum QualityLadder {
             let rung = cmsOtherID(source.id)
             if excluding.contains(rung) { continue }
             if let url = await LibreTVSource.resolveEpisodeURL(
-                title: title, year: year, partIndex: partIndex, source: source)
+                title: title, year: year, partIndex: partIndex, source: source,
+                allowCam: allowCam)
             {
                 return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
             }
         }
 
-        // 5. 简云解析（qq 1920×804 起，covip 720P 垫底）。
+        // 5. 简云解析（qq 1920×804 起；covip 是 720P，v1.0.23 起不试）。
         if let hit = await JianyunSource.resolveAnyLine(
-            title: title, year: year, partIndex: partIndex, excluding: excluding)
+            title: title, year: year, partIndex: partIndex, excluding: excluding,
+            allowCam: allowCam)
         {
             return JuziResolved(
                 url: hit.url, source: jianyunID(hit.line),
-                sourceCN: hit.line == "covip" ? "720P" : "1080P", is4K: false)
+                sourceCN: "1080P", is4K: false)
         }
 
         // 6. 麒麟解析（须平台原地址；与简云 qq 线同源，只当兜底）。
@@ -782,6 +859,173 @@ enum QualityLadder {
                     return JuziResolved(url: url, source: qilinID, sourceCN: "1080P", is4K: false)
                 }
             }
+        }
+        return nil
+    }
+
+    /// 画质面板用：并行解析全部 rung，返回每档实际能拿到的候选
+    ///（按梯子顺序排，同画质只留第一个——面板列的是档位，不是源）。
+    /// 枪版不进这里（allowCam=false）；播失败的 rung（excluding 里）
+    /// 也不列。麒麟与简云 qq 线同源文件，简云已列 1080P 时不再单试；
+    /// 1080P 档一位都没有时才试麒麟兜底。
+    static func allCandidates(
+        title: String, year: String?, partIndex: Int,
+        directEpisodes: [LibreTVEpisode], currentSourceID: String?,
+        excluding: Set<String>
+    ) async -> [JuziResolved] {
+        // 当前详情本身就是枪版：直链 rung 不进面板（走 camOnlyCandidate）。
+        let directIsCam = CamFilter.isCam(title)
+            || (partIndex < directEpisodes.count
+                && CamFilter.isCam(directEpisodes[partIndex].name))
+        var platformURLs: [String] = []
+        let found = await withTaskGroup(of: JuziResolved?.self) { group in
+            if !excluding.contains(lxyyID) {
+                group.addTask {
+                    guard let attempt = await LxyySource.resolve4K(
+                        title: title, year: year, partIndex: partIndex),
+                        let url = attempt.playbackURL
+                    else { return nil }
+                    return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
+                }
+            }
+            if !excluding.contains(piankuID) {
+                group.addTask {
+                    guard let url = await PiankuSource.resolve(
+                        title: title, year: year, partIndex: partIndex)
+                    else { return nil }
+                    return JuziResolved(url: url, source: piankuID, sourceCN: "1080P", is4K: false)
+                }
+            }
+            group.addTask {
+                for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).prefix(4) {
+                    let rung = cmsOtherID(source.id)
+                    if excluding.contains(rung) { continue }
+                    if let url = await LibreTVSource.resolveEpisodeURL(
+                        title: title, year: year, partIndex: partIndex, source: source)
+                    {
+                        return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
+                    }
+                }
+                for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).filter({
+                    LibreTVSource.adultSourceIDs.contains($0.id)
+                }).prefix(2) {
+                    let rung = cmsOtherID(source.id)
+                    if excluding.contains(rung) { continue }
+                    if let url = await LibreTVSource.resolveEpisodeURL(
+                        title: title, year: year, partIndex: partIndex, source: source)
+                    {
+                        return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
+                    }
+                }
+                return nil
+            }
+            group.addTask {
+                guard let hit = await JianyunSource.resolveAnyLine(
+                    title: title, year: year, partIndex: partIndex, excluding: excluding)
+                else { return nil }
+                return JuziResolved(
+                    url: hit.url, source: jianyunID(hit.line),
+                    sourceCN: "1080P", is4K: false)
+            }
+            var out: [JuziResolved] = []
+            for await item in group {
+                if let item { out.append(item) }
+            }
+            return out
+        }
+        // 直链 rung 是同步的，不进任务组，直接按梯子顺序放对位置。
+        var ordered: [JuziResolved] = []
+        if !excluding.contains(cmsDirectID), !directIsCam, partIndex < directEpisodes.count {
+            ordered.append(JuziResolved(
+                url: directEpisodes[partIndex].url,
+                source: cmsDirectID, sourceCN: "1080P", is4K: false))
+        }
+        // 按梯子顺序排：4K → 片库 → 直链 → 其他源 → 简云。
+        let rank: [String: Int] = [
+            lxyyID: 0, piankuID: 1, cmsDirectID: 2, qilinID: 5,
+        ]
+        func rankOf(_ item: JuziResolved) -> Int {
+            if let r = rank[item.source] { return r }
+            if item.source.hasPrefix("cms-") { return 3 }
+            if item.source.hasPrefix("jianyun-") { return 4 }
+            return 9
+        }
+        ordered.append(contentsOf: found)
+        // 整体按梯子顺序排（直链先放进数组、不能让它抢掉片库的 1080P 位置）。
+        ordered.sort { rankOf($0) < rankOf($1) }
+        // 同画质只留第一个（面板列档位，不是列源）。
+        // 720P 不要：v1.0.23 起影视只留 4K 和 1080P，任何 720P 档都不列。
+        var seenLabels = Set<String>()
+        var deduped: [JuziResolved] = []
+        for item in ordered
+        where item.sourceCN != "720P" && seenLabels.insert(item.sourceCN).inserted {
+            deduped.append(item)
+        }
+        // 1080P 档一位都没有：试麒麟兜底（与简云 qq 线同源，只当替补）。
+        // 平台原地址平时不取（洛雪那路 PoW + 搜索 + 详情整套重跑一次
+        // 要 20 秒），只有这里需要时才调一次。
+        if !deduped.contains(where: { $0.sourceCN == "1080P" }),
+           !excluding.contains(qilinID)
+        {
+            if !excluding.contains(lxyyID) {
+                platformURLs = await LxyySource.resolve4K(
+                    title: title, year: year, partIndex: partIndex)?.platformURLs ?? []
+                if platformURLs.isEmpty {
+                    platformURLs = await PiankuSource.platformURLs(title: title, partIndex: partIndex)
+                }
+            }
+            for platformURL in platformURLs {
+                if let url = await QilinResolver.resolve(platformURL: platformURL) {
+                    deduped.append(JuziResolved(
+                        url: url, source: qilinID, sourceCN: "1080P", is4K: false))
+                    break
+                }
+            }
+        }
+        return deduped
+    }
+
+    /// 只剩枪版时的探查：自动梯子全灭（allowCam=false 时）才调，
+    /// 返回第一条枪版候选（sourceCN 标“枪版”），供画质面板标明、
+    /// 让用户自己决定播不播；找不到回 nil（界面照实报没有可播线路）。
+    /// 顺序：当前详情本身 → 其他 CMS 源 → 简云。
+    static func camOnlyCandidate(
+        title: String, year: String?, partIndex: Int,
+        directEpisodes: [LibreTVEpisode], currentSourceID: String?
+    ) async -> JuziResolved? {
+        if partIndex < directEpisodes.count,
+           CamFilter.isCam(title) || CamFilter.isCam(directEpisodes[partIndex].name)
+        {
+            return JuziResolved(
+                url: directEpisodes[partIndex].url,
+                source: cmsDirectID, sourceCN: "枪版", is4K: false)
+        }
+        for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).prefix(4) {
+            if let url = await LibreTVSource.resolveEpisodeURL(
+                title: title, year: year, partIndex: partIndex, source: source,
+                allowCam: true, onlyCam: true)
+            {
+                return JuziResolved(
+                    url: url, source: cmsOtherID(source.id), sourceCN: "枪版", is4K: false)
+            }
+        }
+        for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).filter({
+            LibreTVSource.adultSourceIDs.contains($0.id)
+        }).prefix(2) {
+            if let url = await LibreTVSource.resolveEpisodeURL(
+                title: title, year: year, partIndex: partIndex, source: source,
+                allowCam: true, onlyCam: true)
+            {
+                return JuziResolved(
+                    url: url, source: cmsOtherID(source.id), sourceCN: "枪版", is4K: false)
+            }
+        }
+        if let hit = await JianyunSource.resolveAnyLine(
+            title: title, year: year, partIndex: partIndex, excluding: [],
+            allowCam: true, onlyCam: true)
+        {
+            return JuziResolved(
+                url: hit.url, source: jianyunID(hit.line), sourceCN: "枪版", is4K: false)
         }
         return nil
     }

@@ -384,20 +384,35 @@ enum LibreTVSource {
 
     /// 某源里按标题找片、取某集直链（画质梯子“其他源” rung 用）：
     /// 标题精确匹配优先（同名多条时优先同年份），集号按位置取。
+    /// allowCam=false（默认）：片名/备注/集名带枪版标记的不取；
+    /// onlyCam=true：只取枪版的（“只剩枪版”的探查用）。
     static func resolveEpisodeURL(
-        title: String, year: String?, partIndex: Int, source: LibreTVSourceInfo
+        title: String, year: String?, partIndex: Int, source: LibreTVSourceInfo,
+        allowCam: Bool = false, onlyCam: Bool = false
     ) async -> String? {
         guard let list = await withTimeout(5, {
             try await search(keyword: title, page: 1, source: source)
         }),
             let video = TitleMatch.pick(
-                list, name: \.name, year: \.year, title: title, videoYear: year)
+                list, name: \.name, year: \.year, title: title, videoYear: year,
+                allowCam: allowCam || onlyCam, remarks: \.remarks)
         else { return nil }
+        let isCam = CamFilter.isCam(video.name)
+            || CamFilter.isCam(video.remarks ?? "")
         guard let detail = await withTimeout(5, {
             try await detail(vodId: video.vodId, source: source)
         }), partIndex < detail.episodes.count
         else { return nil }
-        return detail.episodes[partIndex].url
+        let episode = detail.episodes[partIndex]
+        let episodeIsCam = CamFilter.isCam(episode.name)
+        if onlyCam {
+            // 只取枪版：片名/备注/集名任一带枪版标记才算。
+            guard isCam || episodeIsCam else { return nil }
+        } else if !allowCam {
+            // 默认不取枪版：片名/备注/集名任一带标记就不要。
+            guard !isCam && !episodeIsCam else { return nil }
+        }
+        return episode.url
     }
 
     // MARK: - 分类（电影 / 电视剧）
