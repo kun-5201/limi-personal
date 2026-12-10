@@ -905,6 +905,17 @@ enum JuziSource {
     /// 先按默认顺序试，默认顺序里没有的线路再按详情顺序补上，
     /// 解析回 token / 非 URL 的跳过，不把 token 当地址播。
     /// 解析地址有时效，播之前现解析、不缓存 play_url。
+    ///
+    /// 探活只是参考，不是死刑（build 21，见《王国》）：
+    /// 实测这几家 CDN 会按 IP 拦（zy1080_01 对本机出口 IP 直接回 403
+    /// "the source ip is forbidden"，且播放地址里就签着请求方 IP；
+    /// qsvip 从本机连 TLS 握手就超时），而同一条地址在用户手机上
+    /// （国内移动网络、签着手机 IP）是能播的——橘子播放器就是这么
+    /// 播起来的，它根本不预先探活，直接播。所以探活全灭时不要直接
+    /// 回 nil，而是把按优先级排第一条解析出的 http 直链交出去，
+    /// 让 VLC 试；真播不起来有 10 秒看门狗 + retryDirectLine 换线，
+    /// 全部试完才报“没有可播的线路”。只有一条 http 直链都解析不
+    /// 出来时才回 nil。
     static func resolveEpisode(
         detail: JuziDetail, episode: Int,
         preferredLine: JuziLineChoice = .auto,
@@ -920,19 +931,34 @@ enum JuziSource {
         for line in lines where !order.contains(line.source) {
             order.append(line.source)
         }
+        // 先逐条解析，收齐 http 直链候选（按 order 排好）。
+        var candidates: [(line: JuziLineVideo, parsed: JuziParsed)] = []
         for source in order where !excluding.contains(source) {
             guard let line = lines.first(where: { $0.source == source }) else { continue }
             guard let parsed = try? await parse(source: line.source, path: line.path),
                 parsed.playURL.hasPrefix("http://") || parsed.playURL.hasPrefix("https://")
             else { continue }
-            guard await probeURL(parsed.playURL, headers: parsed.headers) else { continue }
-            return JuziResolved(
-                url: parsed.playURL,
-                source: line.source,
-                sourceCN: line.sourceCN,
-                is4K: line.source == "newxfyun")
+            candidates.append((line, parsed))
         }
-        return nil
+        guard !candidates.isEmpty else { return nil }
+        // 探活通过的优先播。
+        for (line, parsed) in candidates {
+            if await probeURL(parsed.playURL, headers: parsed.headers) {
+                return JuziResolved(
+                    url: parsed.playURL,
+                    source: line.source,
+                    sourceCN: line.sourceCN,
+                    is4K: line.source == "newxfyun")
+            }
+        }
+        // 全灭也别判死：把第一条候选直接交出去让 VLC 试，
+        // 看门狗 + 换线会兜底（见上面注释，《王国》就是这么播起来的）。
+        let (line, parsed) = candidates[0]
+        return JuziResolved(
+            url: parsed.playURL,
+            source: line.source,
+            sourceCN: line.sourceCN,
+            is4K: line.source == "newxfyun")
     }
 
     /// 用缓存的详情（没有就先拉详情）解析某集；详情页切集、重播时调。
