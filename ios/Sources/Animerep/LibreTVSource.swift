@@ -362,7 +362,12 @@ enum LibreTVSource {
     /// source 是列表页那条片子记的源：详情必须走同一源拿（不同源的
     /// vod_id 可能撞号）；没传时用当前在用的源。
     static func detail(vodId: String, source: LibreTVSourceInfo? = nil) async throws -> LibreTVDetail {
-        let resolved = source ?? (try requireSource())
+        let resolved: LibreTVSourceInfo
+        if let source {
+            resolved = source
+        } else {
+            resolved = try requireSource()
+        }
         let base = resolved.baseURL
         for action in ["videolist", "detail"] {
             guard let json = try? await fetchJSON(
