@@ -703,6 +703,10 @@ struct PlayerView: View {
     @ObservedObject private var player: VLCPlayer
     @StateObject private var api = APIClient.shared
     @StateObject private var downloads = DownloadStore.shared
+    /// 洛雪TV 滑块验证协调器（单例）：gate 出滑块时梯子把它置 true，
+    /// 这里弹出验证页。内嵌与全屏是同一 PlayerView 实例切
+    /// isFullscreen，只挂这一个 sheet，不会重复弹。
+    @ObservedObject private var gateCoordinator = LxyyGateCoordinator.shared
 
     /// 全屏状态（详情页 isPlayerFullscreen；MineView 下载播放恒为 true）。
     let isFullscreen: Bool
@@ -868,6 +872,9 @@ struct PlayerView: View {
             }
             .sheet(isPresented: $showLogin) {
                 LoginView()
+            }
+            .sheet(isPresented: $gateCoordinator.isVerificationPresented) {
+                LxyyVerificationView()
             }
             .confirmationDialog("更多", isPresented: $showMore, titleVisibility: .hidden) {
                 // 直连模式（影视源）藏起收藏/下载：那两个调动漫共和国接口，

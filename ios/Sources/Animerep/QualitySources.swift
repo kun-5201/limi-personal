@@ -191,13 +191,21 @@ enum LxyySource {
         let grant: String
     }
 
-    /// 4K 解析入口：整步 20 秒封顶，超时/无结果都回 nil（梯子继续往下走）。
+    /// 4K 解析入口：先过 gate（滑块时按需弹验证页——这一步
+    /// 不进 20 秒超时，用户滑滑块的时间不算在解析超时里），
+    /// 再 20 秒封顶做搜索/详情/解析；超时/无结果都回 nil（梯子继续往下走）。
     /// allowCam=false（默认）时片名带枪版标记的结果不取。
+    /// allowSliderPrompt=true 只在自动梯子（用户正等着播）时传，
+    /// 画质面板后台刷新不弹验证页。
     static func resolve4K(
-        title: String, year: String?, partIndex: Int, allowCam: Bool = false
+        title: String, year: String?, partIndex: Int, allowCam: Bool = false,
+        allowSliderPrompt: Bool = false
     ) async -> LxyyAttempt? {
-        await withTimeout(20) {
-            guard await ensureAccess() else { throw QualityError.notFound }
+        guard await ensureAccess(
+            allowSliderPrompt: allowSliderPrompt,
+            verificationKey: allowSliderPrompt ? "\(title)|\(partIndex)" : nil)
+        else { return nil }
+        return await withTimeout(20) {
             let hits = try await search(title: title)
             guard let hit = TitleMatch.pick(
                 hits, name: \.name, year: \.year, title: title, videoYear: year,
@@ -247,35 +255,64 @@ enum LxyySource {
     }
 
     /// 先过 gate（已有 72h cookie 时跳过）再拿 session；都通才返回 true。
-    private static func ensureAccess() async -> Bool {
+    /// gate 出滑块时：allowSliderPrompt=true（自动梯子、用户正等着播）
+    /// 才弹验证页让用户手动滑；画质面板后台刷新不弹，直接回 false。
+    /// 用户滑完后 WK 里的 72h Cookie 已抄到共享库，再确认一次。
+    private static func ensureAccess(
+        allowSliderPrompt: Bool = false, verificationKey: String? = nil
+    ) async -> Bool {
         if !hasValidGateCookies() {
-            guard await runGate() else { return false }
+            switch await runGate() {
+            case .verified:
+                break
+            case .sliderNeeded:
+                guard allowSliderPrompt, let key = verificationKey,
+                      await LxyyGateCoordinator.shared.requestVerification(key: key),
+                      hasValidGateCookies()
+                else { return false }
+            case .failed:
+                return false
+            }
         }
         return await startSession()
     }
 
+    /// gate 结果：verified（已有 72h cookie 或 PoW 解出）、
+    /// sliderNeeded（站方出了滑块模式，只能用户手动滑）、
+    /// failed（网络/解析失败）。
+    private enum GateResult {
+        case verified
+        case sliderNeeded
+        case failed
+    }
+
     /// GET turnstile_gate.php 取 PoW 挑战 → 解 SHA256(salt:nonce)
     /// 前 bits 位为 0 → POST 回去换 72h cookie。mode 是 slider
-    ///（滑块验证）时解不了，返回 false（梯子继续往下走）。
-    private static func runGate() async -> Bool {
-        guard let url = URL(string: base + "/turnstile_gate.php") else { return false }
+    ///（滑块验证）时解不了，回 sliderNeeded——由调用方决定
+    /// 是否弹验证页让用户手动滑（不写自动解滑块的代码）。
+    private static func runGate() async -> GateResult {
+        guard let url = URL(string: base + "/turnstile_gate.php") else { return .failed }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(base + "/", forHTTPHeaderField: "Referer")
         guard let (data, response) = try? await session.data(for: request),
             let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
             let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
+        else { return .failed }
         let payload = (top["data"] as? [String: Any]) ?? top
-        if (payload["verified"] as? Bool) == true { return true }
-        guard (payload["mode"] as? String) == "pow",
-            let challenge = payload["challenge"] as? [String: Any],
+        if (payload["verified"] as? Bool) == true { return .verified }
+        guard (payload["mode"] as? String) == "pow" else {
+            // 不是 pow：slider 模式（滑块拼图）单独报出来，
+            // 其他未知 mode 当失败处理。
+            return (payload["mode"] as? String) == "slider" ? .sliderNeeded : .failed
+        }
+        guard let challenge = payload["challenge"] as? [String: Any],
             let id = challenge["id"] as? String,
             let salt = challenge["salt"] as? String,
             let sig = challenge["sig"] as? String
-        else { return false }
+        else { return .failed }
         let bits = challenge["bits"] as? Int ?? 14
-        guard let solved = solvePoW(salt: salt, bits: bits) else { return false }
+        guard let solved = solvePoW(salt: salt, bits: bits) else { return .failed }
         var post = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         post.httpMethod = "POST"
         post.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -290,9 +327,9 @@ enum LxyySource {
             let postHTTP = postResponse as? HTTPURLResponse,
             (200..<300).contains(postHTTP.statusCode),
             let postTop = try? JSONSerialization.jsonObject(with: postData) as? [String: Any]
-        else { return false }
+        else { return .failed }
         let postPayload = (postTop["data"] as? [String: Any]) ?? postTop
-        return (postPayload["verified"] as? Bool) == true
+        return (postPayload["verified"] as? Bool) == true ? .verified : .failed
     }
 
     /// 解 PoW：找 nonce 使 SHA256(salt + ":" + nonce) 前 bits 位为 0。
@@ -779,9 +816,12 @@ enum QualityLadder {
         var platformURLs: [String] = []
 
         // 1. 洛雪TV Bilibili 真 4K（4096×1716）。
+        // gate 出滑块时这里弹验证页（用户正等着播）：用户手动滑完
+        // 回来继续 4K；点跳过/超时则这级作罢、往下回落。
         if !excluding.contains(lxyyID) {
             if let attempt = await LxyySource.resolve4K(
-                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+                title: title, year: year, partIndex: partIndex, allowCam: allowCam,
+                allowSliderPrompt: true)
             {
                 platformURLs = attempt.platformURLs
                 if let url = attempt.playbackURL {
@@ -1033,8 +1073,10 @@ enum QualityLadder {
 
     /// Juzi 路（默认路）的前置 4K：线路选“自动”时先试洛雪 4K，
     /// 没有/播不了再走 Juzi 自己的线路（含 4K-3）；手动选了线的尊重用户选择。
+    /// gate 出滑块时这里也弹验证页（用户点了播放、正等着播）。
     static func lxyyCandidate(title: String, year: String?, partIndex: Int) async -> JuziResolved? {
-        guard let attempt = await LxyySource.resolve4K(title: title, year: year, partIndex: partIndex),
+        guard let attempt = await LxyySource.resolve4K(
+            title: title, year: year, partIndex: partIndex, allowSliderPrompt: true),
             let url = attempt.playbackURL
         else { return nil }
         return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
