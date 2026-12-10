@@ -321,7 +321,9 @@ enum LibreTVSource {
 
     /// 从分类树里算电影 / 电视剧的 type_id：
     /// 电影 = 名字含“电影”的节点及其子节点；
-    /// 电视剧 = 名字含“电视剧”的节点及其子节点（国产剧、港剧、韩剧等挂在它下面）。
+    /// 电视剧 = 名字含“电视剧”或“连续剧”的节点及其子节点
+    /// （魔都把电视剧叫“连续剧”，不含“电视剧”三字，旧代码
+    /// 只认“电视剧”会漏掉整棵树，电视剧列表只能走兜底）。
     static func resolveCategoryIDs(
         from categories: [LibreTVSourceCategory]
     ) -> (movie: [String], tv: [String]) {
@@ -339,9 +341,29 @@ enum LibreTVSource {
             }
             return Array(ids)
         }
-        let movieRoots = categories.filter { $0.typeName.contains("电影") }
-        let tvRoots = categories.filter { $0.typeName.contains("电视剧") }
-        return (closure(of: movieRoots), closure(of: tvRoots))
+        return (closure(of: rootCategories(for: .movie, from: categories)),
+                closure(of: rootCategories(for: .tv, from: categories)))
+    }
+
+    /// 电影 / 电视剧的根节点（分类树里的顶级节点）：
+    /// 电影 = 名字含“电影”；电视剧 = 含“电视剧”或“连续剧”，
+    /// 再加顶级节点里名字带“剧”的（比如魔都的“AI漫剧”，
+    /// 它不在“连续剧”下面，但首页电视剧列表里本来就有它，
+    /// 用户截图里也有，不能修没了）。
+    static func rootCategories(
+        for category: LibreTVCategory, from categories: [LibreTVSourceCategory]
+    ) -> [LibreTVSourceCategory] {
+        switch category {
+        case .movie:
+            return categories.filter { $0.typeName.contains("电影") }
+        case .tv:
+            return categories.filter {
+                $0.typeName.contains("电视剧") || $0.typeName.contains("连续剧")
+                    || ($0.parentId == "0" && $0.typeName.contains("剧"))
+            }
+        case .netflix:
+            return []
+        }
     }
 
     /// 该分类的列表：{base}?ac=videolist&t={type_id}&pg={页}，

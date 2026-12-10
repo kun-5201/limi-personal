@@ -1,3 +1,4 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
 
@@ -17,6 +18,10 @@ import Foundation
 /// 不接；臻享、蓝光、洛雪备用、麒麟 mv83mv2y、洛雪聚合、m1907
 /// 实测不可用，不接。注意：limi 里的“麒麟” rung 是默认解析
 /// svip.qlplayer.cyou，不是截图上的“麒麟”按钮（mv83mv2y）。
+///
+/// v1.0.25：滑块加自动解（先自动、失败换新题最多 3 次、再失败弹
+/// v1.0.23 的手动页）；电影电视剧首页列表不动布局，只修电视剧
+/// 分类根节点（见 LibreTVSource.resolveCategoryIDs）。
 ///
 /// 多多自建真 4K（HEVC 3840×1610）要 WASM 解码 + 限时 auth_key +
 /// AES-128，Swift 里实现 WASM 运行时不可行，不做。
@@ -340,8 +345,8 @@ enum LxyySource {
         return await startSession()
     }
 
-    /// gate 结果：verified（已有 72h cookie 或 PoW 解出）、
-    /// sliderNeeded（站方出了滑块模式，只能用户手动滑）、
+    /// gate 结果：verified（已有 72h cookie 或 PoW 解出或滑块自动解出）、
+    /// sliderNeeded（站方出了滑块模式，自动解 3 次都失败，只能用户手动滑）、
     /// failed（网络/解析失败）。
     private enum GateResult {
         case verified
@@ -351,8 +356,9 @@ enum LxyySource {
 
     /// GET turnstile_gate.php 取 PoW 挑战 → 解 SHA256(salt:nonce)
     /// 前 bits 位为 0 → POST 回去换 72h cookie。mode 是 slider
-    ///（滑块验证）时解不了，回 sliderNeeded——由调用方决定
-    /// 是否弹验证页让用户手动滑（不写自动解滑块的代码）。
+    ///（滑块验证）时先走自动解（v1.0.25：拿新题 → 定位缺口 →
+    /// 拟人轨迹提交，失败换新题最多重提 3 次）；自动解 3 次都失败
+    /// 才回 sliderNeeded，由调用方决定是否弹验证页让用户手动滑。
     private static func runGate() async -> GateResult {
         guard let url = URL(string: base + "/turnstile_gate.php") else { return .failed }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
@@ -365,8 +371,12 @@ enum LxyySource {
         let payload = (top["data"] as? [String: Any]) ?? top
         if (payload["verified"] as? Bool) == true { return .verified }
         guard (payload["mode"] as? String) == "pow" else {
-            // 不是 pow：slider 模式（滑块拼图）单独报出来，
+            // 不是 pow：slider 模式先走自动解，自动失败再报 sliderNeeded，
             // 其他未知 mode 当失败处理。
+            if (payload["mode"] as? String) == "slider",
+               await solveSliderAutomatically() {
+                return .verified
+            }
             return (payload["mode"] as? String) == "slider" ? .sliderNeeded : .failed
         }
         guard let challenge = payload["challenge"] as? [String: Any],
@@ -415,6 +425,283 @@ enum LxyySource {
             nonce += 1
         }
         return nil
+    }
+
+    // MARK: - 滑块自动解（v1.0.25）
+
+    /// 72h 人机验证 cookie 是否在共享 cookie 库里（自动解成功后服务端发的
+    /// mv_res_human）。注意不能只查 hasValidGateCookies()——GET 拿题时发的
+    /// mv_res_sid/vid 也带 mv_res_ 前缀，POST 失败时它们也在，不能当成功标志。
+    private static func hasHumanCookie() -> Bool {
+        guard let url = URL(string: base + "/") else { return false }
+        let cookies = HTTPCookieStorage.shared.cookies(for: url) ?? []
+        return cookies.contains {
+            $0.name == "mv_res_human"
+                && ($0.expiresDate == nil || $0.expiresDate! > Date())
+        }
+    }
+
+    /// 撞上滑块时先走自动解：拿新题 → 定位缺口 → 拟人轨迹提交；
+    /// 失败换新题重提，最多 3 次；3 次都失败返回 false，
+    /// 调用方再弹 v1.0.23 的手动滑块页（手动方案不删）。
+    /// 只在确实需要 4K 且撞上滑块时才调（runGate 的 slider 分支），
+    /// 不提前批量刷题；每次尝试都拿新题（题目一次提交即作废，
+    /// 失败不能原题重提）。算法照实测报告
+    /// ~/workspace/lxyy/slider-auto-check/REPORT.md：
+    /// 11 次提交过 10 次，正常算法 6/6 全过，容差 +5 到 +8。
+    private static func solveSliderAutomatically() async -> Bool {
+        for _ in 0..<3 {
+            if await solveSliderOnce() { return true }
+        }
+        return false
+    }
+
+    private static func solveSliderOnce() async -> Bool {
+        guard let challenge = await fetchSliderChallenge(),
+              let x = detectSliderGap(bgData: challenge.bgData, pieceData: challenge.pieceData)
+        else { return false }
+        // 提交前停 0.5–1s，更像人手；题有效期 181 秒，余量充足。
+        try? await Task.sleep(nanoseconds: UInt64.random(in: 500_000_000...1_000_000_000))
+        let durationMs = Int.random(in: 900...2000)
+        let trail = humanTrail(finalKnobPx: x, durationMs: durationMs)
+        guard await submitSlider(
+            challenge: challenge, x: x, durationMs: durationMs, trail: trail)
+        else { return false }
+        // POST 回 verified:true 还不够：确认 72h cookie 真落进共享库了。
+        return hasHumanCookie()
+    }
+
+    private struct SliderChallenge {
+        let id: String
+        let sig: String
+        let bgData: Data
+        let pieceData: Data
+    }
+
+    /// 拿滑块题：GET /turnstile_gate.php?mode=slider 可强制出题。
+    /// 回包是顶层字段 {success, verified, mode:"slider",
+    /// challenge:{id, sig, exp, width:300, height:150, piece_width:54,
+    /// bg, piece}}；bg 是 300×150 JPEG data URL，piece 是 54×150 RGBA PNG。
+    /// exp 有效期只有 181 秒，拿题后立即算立即提。
+    /// 和提交共用同一个 URLSession（cookie 自动带上：GET 会发
+    /// mv_res_sid + mv_res_vid，POST 必须带它们，不然回 403）。
+    private static func fetchSliderChallenge() async -> SliderChallenge? {
+        let stamp = Int(Date().timeIntervalSince1970 * 1000)
+        guard let url = URL(string: base + "/turnstile_gate.php?mode=slider&_=\(stamp)") else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(base + "/", forHTTPHeaderField: "Referer")
+        request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        request.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
+        request.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
+        request.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+        request.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let payload = (top["data"] as? [String: Any]) ?? top
+        guard (payload["mode"] as? String) == "slider",
+              let challenge = payload["challenge"] as? [String: Any],
+              let id = challenge["id"] as? String,
+              let sig = challenge["sig"] as? String,
+              let bgString = challenge["bg"] as? String,
+              let pieceString = challenge["piece"] as? String,
+              let bgData = dataFromDataURL(bgString),
+              let pieceData = dataFromDataURL(pieceString)
+        else { return nil }
+        if let exp = challenge["exp"] as? NSNumber,
+           Date().timeIntervalSince1970 > exp.doubleValue { return nil }
+        return SliderChallenge(id: id, sig: sig, bgData: bgData, pieceData: pieceData)
+    }
+
+    private static func dataFromDataURL(_ string: String) -> Data? {
+        if let comma = string.firstIndex(of: ",") {
+            return Data(base64Encoded: String(string[string.index(after: comma)...]))
+        }
+        return Data(base64Encoded: string)
+    }
+
+    /// 提交：POST /turnstile_gate.php，
+    /// {mode:"slider", id, sig, x, duration_ms, trail}，x 是逻辑坐标
+    ///（300 宽下的 piece 左缘）。成功回 verified:true，
+    /// 服务端发 72h cookie mv_res_human。
+    private static func submitSlider(
+        challenge: SliderChallenge, x: Int, durationMs: Int, trail: [[Int]]
+    ) async -> Bool {
+        guard let url = URL(string: base + "/turnstile_gate.php") else { return false }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.httpMethod = "POST"
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(base + "/", forHTTPHeaderField: "Referer")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        request.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
+        request.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
+        request.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+        request.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
+        let body: [String: Any] = [
+            "mode": "slider", "id": challenge.id, "sig": challenge.sig,
+            "x": Double(x), "duration_ms": durationMs, "trail": trail,
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        let payload = (top["data"] as? [String: Any]) ?? top
+        return (payload["verified"] as? Bool) == true
+    }
+
+    /// 拟人拖动轨迹：45–75 点、缓动（easeInOutCubic）+ y 抖动 ±2、
+    /// 尾段微调；总时长 900–2000ms。服务端目前基本不查轨迹，
+    /// 但留拟人轨迹防以后加严。点格式 [knob_px, dy, dt_ms]，
+    /// 首点 [0, dy, 0]，末点 x = 目标、dt = 总时长。
+    private static func humanTrail(finalKnobPx: Int, durationMs: Int) -> [[Int]] {
+        let n = Int.random(in: 45...75)
+        var dts = (0..<n).map { _ in Int.random(in: 8...30) }
+        let total = dts.reduce(0, +)
+        let scale = Double(durationMs) / Double(max(1, total))
+        dts = dts.map { max(5, Int(Double($0) * scale)) }
+        var points: [[Int]] = []
+        var t = 0
+        for k in 0...n {
+            let f = Double(k) / Double(n)
+            let e: Double
+            if f < 0.5 {
+                e = 4 * f * f * f
+            } else {
+                e = 1 - pow(-2 * f + 2, 3) / 2
+            }
+            var x = Double(finalKnobPx) * e
+            if f > 0.92 { x += Double.random(in: -1.5...0.5) }
+            x = max(0, min(Double(finalKnobPx) + 1, x))
+            let dy = Int.random(in: -2...2)
+            t += k < n ? dts[k] : 0
+            points.append([Int(round(x)), dy, t])
+        }
+        points[points.count - 1][0] = finalKnobPx
+        points[points.count - 1][2] = durationMs
+        return points
+    }
+
+    /// 缺口定位（照实测报告的算法，离线 7 样本 + 线上 11 次提交验证过）：
+    /// piece alpha 掩码定 y（缺口的 y 就是 piece 不透明区的 y），x 在
+    /// 0–(bg宽-piece宽) 扫，分数 = 归一化边缘对齐 + 归一化内部深色占比，
+    /// 取最高。RGB 模板匹配已证伪（缺口里是深色不是原图），不要走那条路。
+    /// 返回逻辑坐标 x（300 宽下的 piece 左缘）。
+    private static func detectSliderGap(bgData: Data, pieceData: Data) -> Int? {
+        guard let bgImage = cgImage(from: bgData),
+              let pieceImage = cgImage(from: pieceData),
+              let bg = rgbaPixels(of: bgImage),
+              let piece = rgbaPixels(of: pieceImage)
+        else { return nil }
+        let bgW = bg.width, bgH = bg.height
+        let pieceW = piece.width, pieceH = piece.height
+        guard bgW > pieceW, bgH > 0, pieceW >= 20, pieceH > 0 else { return nil }
+        // piece alpha 掩码 + y 范围（alpha > 10 算不透明）。
+        var mask = [Bool](repeating: false, count: pieceW * pieceH)
+        var y0 = pieceH, y1 = -1
+        for y in 0..<pieceH {
+            for x in 0..<pieceW {
+                if piece.pixels[(y * pieceW + x) * 4 + 3] > 10 {
+                    mask[y * pieceW + x] = true
+                    y0 = min(y0, y)
+                    y1 = max(y1, y)
+                }
+            }
+        }
+        guard y1 >= y0 else { return nil }
+        let maskH = y1 - y0 + 1
+        // 背景灰度梯度幅值 + 深色掩码（缺口是深色拼图洞 + 白色描边）。
+        var grad = [Float](repeating: 0, count: bgW * bgH)
+        var dark = [Bool](repeating: false, count: bgW * bgH)
+        func gray(_ x: Int, _ y: Int) -> Float {
+            let i = (y * bgW + x) * 4
+            return (Float(bg.pixels[i]) + Float(bg.pixels[i + 1]) + Float(bg.pixels[i + 2])) / 3
+        }
+        for y in 0..<bgH {
+            for x in 0..<bgW {
+                let i = (y * bgW + x) * 4
+                let r = bg.pixels[i], g = bg.pixels[i + 1], b = bg.pixels[i + 2]
+                dark[y * bgW + x] = r < 60 && g < 80 && b < 110 && b >= r
+                let xm = max(0, x - 1), xp = min(bgW - 1, x + 1)
+                let ym = max(0, y - 1), yp = min(bgH - 1, y + 1)
+                let gx = (gray(xp, y) - gray(xm, y)) / 2
+                let gy = (gray(x, yp) - gray(x, ym)) / 2
+                grad[y * bgW + x] = (gx * gx + gy * gy).squareRoot()
+            }
+        }
+        // 边界环（1px）与内缩 2px 的内部；腐蚀用 4 邻域，边界置 false。
+        func erode(_ m: [Bool], _ w: Int, _ h: Int, times: Int) -> [Bool] {
+            var cur = m
+            for _ in 0..<times {
+                var next = [Bool](repeating: false, count: w * h)
+                for y in 1..<(h - 1) {
+                    for x in 1..<(w - 1) {
+                        let i = y * w + x
+                        next[i] = cur[i] && cur[i - w] && cur[i + w] && cur[i - 1] && cur[i + 1]
+                    }
+                }
+                cur = next
+            }
+            return cur
+        }
+        let maskRows = (0..<maskH).flatMap { dy in
+            (0..<pieceW).map { mask[(y0 + dy) * pieceW + $0] }
+        }
+        let boundary = zip(maskRows, erode(maskRows, pieceW, maskH, times: 1)).map { $0.0 && !$0.1 }
+        let interior = erode(maskRows, pieceW, maskH, times: 2)
+        let maxX = bgW - pieceW
+        var edgeScores = [Float](repeating: 0, count: maxX + 1)
+        var intScores = [Float](repeating: 0, count: maxX + 1)
+        let boundaryCount = max(1, boundary.filter { $0 }.count)
+        let interiorCount = max(1, interior.filter { $0 }.count)
+        for x in 0...maxX {
+            var edgeSum: Float = 0
+            var intSum: Float = 0
+            for dy in 0..<maskH {
+                for dx in 0..<pieceW {
+                    let mi = dy * pieceW + dx
+                    if boundary[mi] { edgeSum += grad[(y0 + dy) * bgW + x + dx] }
+                    if interior[mi], dark[(y0 + dy) * bgW + x + dx] { intSum += 1 }
+                }
+            }
+            edgeScores[x] = edgeSum / Float(boundaryCount)
+            intScores[x] = intSum / Float(interiorCount)
+        }
+        func normalize(_ a: [Float]) -> [Float] {
+            guard let lo = a.min(), let hi = a.max(), hi > lo else {
+                return [Float](repeating: 0, count: a.count)
+            }
+            return a.map { ($0 - lo) / (hi - lo) }
+        }
+        let combined = zip(normalize(edgeScores), normalize(intScores)).map { $0.0 + $0.1 }
+        guard let best = combined.enumerated().max(by: { $0.element < $1.element }) else { return nil }
+        return best.offset
+    }
+
+    private static func cgImage(from data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { return nil }
+        return image
+    }
+
+    /// 解成 RGBA8 像素（byteOrder32Big + premultipliedLast → 内存顺序 R,G,B,A）。
+    /// piece 只用 alpha 通道；bg 只用 RGB。
+    private static func rgbaPixels(of image: CGImage) -> (width: Int, height: Int, pixels: [UInt8])? {
+        let width = image.width, height = image.height
+        guard width > 0, height > 0 else { return nil }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let context = CGContext(
+            data: &pixels, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo)
+        else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return (width, height, pixels)
     }
 
     /// POST /api/playback-session.php {} → {success:true, csrf}。
