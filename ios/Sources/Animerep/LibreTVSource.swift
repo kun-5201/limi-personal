@@ -7,19 +7,19 @@ import Foundation
 /// 详情回 vod_play_url，格式是 $$$ 分线路、# 分集、$ 后是地址，
 /// 优先取含 .m3u8 的线路，兜底再从 vod_content 里提取 m3u8。
 ///
-/// 内置源（用户 2026-12-10 定全部内置，取代 2026-12-09
-/// “不用焊死在软件里面”的决定）：如意默认首选，其余 12 个（红牛、
-/// 爱奇艺、极速、火狐、猫眼、速博、新浪、虎牙、U酷、无尽、非凡、
-/// 光速、电影天堂；新浪与速博同一后端，共 13 个后端、14 个地址）
-/// 做备选，可在“我的”页切换。用户自己填的源优先于内置源；
-/// 内置源可在“我的”页删除（删了就不再用，重启保持删除状态），
-/// “恢复默认”清掉自定义源 + 恢复全部内置源、回到如意。
-/// 源名只在“我的”页源管理里显示，首页/搜索/详情/播放页不显示来源名；
-/// 播放页“更多 → 当前源”、历史记录里能确认当前这条走的是哪个源。
+/// 内置源（v1.0.21，用户定全部内置）：西瓜影视 74 条里的影视类
+/// 39 条 + 创享 1 条，共 40 条；另保留旧版非凡地址（cj.ffzyapi.com，
+/// 不在 74 条里），合计 41 条。如意默认首选。源全埋进软件、界面上
+/// 一个源都不显示（“我的”页不列源清单、不显示当前源，播放页“更多”
+/// 里没有“当前源”，历史里不显示源名）；源的内部逻辑保留：内置源全在、
+/// 默认如意、电影电视剧按画质梯子自动切换（见 QualitySources.swift）。
+/// 用户自己填源的入口已藏起来，不填就用内置的。
+/// 内置源的删除/恢复状态仍按本机 UserDefaults 走（旧机删过的保持删除）。
 enum LibreTVSource {
-    /// 内置源：id（本机存激活/删除状态用）、管理页显示名、CMS 地址。
+    /// 内置源：id（本机存激活/删除状态用）、内部名、CMS 地址。
     /// 如意排第一，默认首选（实测最好：仙逆 170 集，
     /// 第 1 集 1920x816 1080P m3u8 直链无加密）。
+    /// 35 条成人源排除（与 limi 无关）；荐片不是标准 CMS，不埋。
     static let builtInSources: [LibreTVSourceInfo] = [
         LibreTVSourceInfo(id: "ruyi", name: "如意", baseURL: "https://cj.rycjapi.com/api.php/provide/vod/"),
         LibreTVSourceInfo(id: "hongniu", name: "红牛", baseURL: "https://www.hongniuzy2.com/api.php/provide/vod/"),
@@ -28,14 +28,68 @@ enum LibreTVSource {
         LibreTVSourceInfo(id: "huohu", name: "火狐", baseURL: "https://hhzyapi.com/api.php/provide/vod/"),
         LibreTVSourceInfo(id: "maoyan", name: "猫眼", baseURL: "https://api.maoyanapi.top/api.php/provide/vod/"),
         LibreTVSourceInfo(id: "subo", name: "速博", baseURL: "https://subocaiji.com/api.php/provide/vod/"),
-        LibreTVSourceInfo(id: "xinlang", name: "新浪", baseURL: "http://api.xinlangapi.com/xinlangapi.php/provide/vod/"),
+        LibreTVSourceInfo(id: "xinlang", name: "新浪", baseURL: "https://api.xinlangapi.com/xinlangapi.php/provide/vod/"),
         LibreTVSourceInfo(id: "huya", name: "虎牙", baseURL: "https://www.huyaapi.com/api.php/provide/vod/from/hym3u8/"),
         LibreTVSourceInfo(id: "uku", name: "U酷", baseURL: "https://api.ukuapi88.com/api.php/provide/vod/"),
         LibreTVSourceInfo(id: "wujin", name: "无尽", baseURL: "https://api.wujinapi.com/api.php/provide/vod/"),
         LibreTVSourceInfo(id: "feifan", name: "非凡", baseURL: "http://cj.ffzyapi.com/api.php/provide/vod/"),
         LibreTVSourceInfo(id: "guangsu", name: "光速", baseURL: "https://api.guangsuapi.com/api.php/provide/vod/"),
         LibreTVSourceInfo(id: "dytt", name: "电影天堂", baseURL: "http://caiji.dyttzyapi.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "moduo", name: "魔都", baseURL: "https://www.mdzyapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "zy360", name: "360资源", baseURL: "https://360zyzz.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "baofeng", name: "暴风", baseURL: "https://bfzyapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "wujin2", name: "无尽2", baseURL: "https://api.wujinapi.me/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "piaoling", name: "飘零", baseURL: "https://p2100.net/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "moduoAnime", name: "魔都动漫", baseURL: "https://caiji.moduapi.cc/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "jinying", name: "金鹰", baseURL: "https://jyzyapi.com/provide/vod/from/jinyingyun/at/json"),
+        LibreTVSourceInfo(id: "douban", name: "豆瓣", baseURL: "https://caiji.dbzy5.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "maotai", name: "茅台", baseURL: "https://caiji.maotaizy.cc/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "liangzi", name: "量子", baseURL: "https://cj.lziapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "kuaiche", name: "快车", baseURL: "https://caiji.kuaichezy.org/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "shandian", name: "闪电", baseURL: "https://xsd.sdzyapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "wolong", name: "卧龙", baseURL: "https://wolongzyw.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "ikun", name: "iKun", baseURL: "https://ikunzyapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "liangzi2", name: "量子2", baseURL: "https://cj.lzcaiji.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "feifan2", name: "非凡2", baseURL: "https://api.ffzyapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "zuida", name: "最大", baseURL: "https://api.zuidapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "wangwang", name: "旺旺", baseURL: "https://api.wwzy.tv/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "baidu", name: "百度云", baseURL: "https://pz.v88.qzz.io/?url=https://api.apibdzy.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "aidan", name: "艾旦", baseURL: "https://pz.v88.qzz.io/?url=https://lovedan.net/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "zuida2", name: "最大点播", baseURL: "https://zuidazy.me/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "wangwang2", name: "旺旺短剧", baseURL: "https://wwzy.tv/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "youzhi", name: "优质", baseURL: "https://api.yzzy-api.com/inc/apijson.php"),
+        LibreTVSourceInfo(id: "yaya", name: "鸭鸭", baseURL: "https://cj.yayazy.net/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "suoni", name: "索尼", baseURL: "https://suoniapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "yinghua", name: "樱花", baseURL: "https://m3u8.apiyhzy.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "chuangxiang", name: "创享", baseURL: "https://ys.cxkjg.cn/api/provide/vod"),
     ]
+
+    /// 回落搜索 / 画质梯子“其他源” rung 的优先顺序（本机 2026-12-10
+    /// 探活 + 之前实测排的；本机不通不等于手机上播不了，顺序只是偏好）。
+    /// 最大/最大点播搜词被忽略（回全库），百度云/艾旦代理 404，
+    /// 这 4 个不进回落（仍留在内置源里）。
+    static let fallbackSearchOrder: [String] = [
+        "hongniu", "maoyan", "guangsu", "subo", "moduo", "zy360",
+        "liangzi", "ikun", "jisu", "feifan2", "youzhi", "jinying",
+        "huohu", "uku", "wujin", "wujin2", "feifan", "dytt",
+        "iqiyi", "huya", "liangzi2", "baofeng", "moduoAnime",
+        "piaoling", "douban", "maotai", "kuaiche", "shandian",
+        "wolong", "wangwang", "yinghua", "suoni", "yaya",
+        "wangwang2", "chuangxiang",
+    ]
+
+    /// 不进回落搜索的内置源 id（搜词被忽略或代理不通，见上）。
+    static let searchIgnoredIDs: Set<String> = ["zuida", "zuida2", "baidu", "aidan"]
+
+    /// 回落用的源：没被删的内置源（排除当前源与搜词被忽略的），
+    /// 按 fallbackSearchOrder 排，没排进来的按内置顺序缀在后面。
+    static func fallbackSources(excludingCurrent currentID: String?) -> [LibreTVSourceInfo] {
+        let active = activeBuiltInSources.filter {
+            $0.id != currentID && !searchIgnoredIDs.contains($0.id)
+        }
+        let rank = Dictionary(uniqueKeysWithValues: fallbackSearchOrder.enumerated().map { ($1, $0) })
+        return active.sorted { (rank[$0.id] ?? 1000) < (rank[$1.id] ?? 1000) }
+    }
 
     /// 本机存储键：只存用户自己填的源地址，不进代码、不进 Git。
     static let storeKey = "limi.libretv.baseURL"
@@ -144,7 +198,7 @@ enum LibreTVSource {
         currentSource?.baseURL
     }
 
-    /// 切换到某个内置源（管理页点按）。
+    /// 切换到某个内置源（内部逻辑保留，界面上已不显示源清单）。
     static func setActiveBuiltIn(id: String) {
         guard builtInSources.contains(where: { $0.id == id }) else { return }
         activeSourceID = id
@@ -230,14 +284,49 @@ enum LibreTVSource {
     // MARK: - 搜索
 
     /// 搜索：{base}?ac=videolist&wd=关键词&pg=1（只取第 1 页）。
-    /// 结果带上查的是哪个源（详情和播放页“当前源”靠它确认）。
+    /// 结果带上查的是哪个源（详情和续播路由靠它确认，界面上不显示）。
+    /// 第 1 页当前源搜不到时，在其他内置源里找（最多 3 个，每源 6 秒封顶），
+    /// 直到有结果；翻页不回落（避免中途换源）。
     static func search(keyword: String, page: Int = 1) async throws -> [LibreTVVideo] {
         let source = try requireSource()
         let key = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return [] }
+        let first = try await search(keyword: key, page: page, source: source)
+        if page == 1, first.isEmpty {
+            for alt in fallbackSources(excludingCurrent: source.id).prefix(3) {
+                if let hit = await withTimeout(6, {
+                    try await search(keyword: key, page: 1, source: alt)
+                }), !hit.isEmpty {
+                    return hit
+                }
+            }
+        }
+        return first
+    }
+
+    /// 指定源搜索（回落与画质梯子“其他源” rung 用）。
+    static func search(keyword: String, page: Int = 1, source: LibreTVSourceInfo) async throws -> [LibreTVVideo] {
         let json = try await fetchJSON(
-            base: source.baseURL, query: ["ac": "videolist", "wd": key, "pg": String(page)])
+            base: source.baseURL, query: ["ac": "videolist", "wd": keyword, "pg": String(page)])
         return parseSearchList(json, source: source)
+    }
+
+    /// 某源里按标题找片、取某集直链（画质梯子“其他源” rung 用）：
+    /// 标题精确匹配优先（同名多条时优先同年份），集号按位置取。
+    static func resolveEpisodeURL(
+        title: String, year: String?, partIndex: Int, source: LibreTVSourceInfo
+    ) async -> String? {
+        guard let list = await withTimeout(5, {
+            try await search(keyword: title, page: 1, source: source)
+        }),
+            let video = TitleMatch.pick(
+                list, name: \.name, year: \.year, title: title, videoYear: year)
+        else { return nil }
+        guard let detail = await withTimeout(5, {
+            try await detail(vodId: video.vodId, source: source)
+        }), partIndex < detail.episodes.count
+        else { return nil }
+        return detail.episodes[partIndex].url
     }
 
     // MARK: - 分类（电影 / 电视剧）
@@ -509,10 +598,9 @@ enum LibreTVProvider: String, Hashable {
     }
 }
 
-/// 一个影视源：id（本机存激活/删除状态用）、管理页显示名、CMS 地址。
-/// 搜出来/播的每条片子都带着它，详情、播放页“当前源”、历史记录
-/// 靠它确认这条走的是哪个源。只在“我的”页源管理里显示名字，
-/// 首页/搜索/详情页不显示来源名。
+/// 一个影视源：id（本机存激活/删除状态用）、内部名、CMS 地址。
+/// 搜出来/播的每条片子都带着它，详情、续播路由靠它确认这条走的是
+/// 哪个源（只在内部流转，界面上不显示源名/源地址）。
 struct LibreTVSourceInfo: Hashable {
     let id: String
     let name: String
@@ -631,7 +719,7 @@ enum LibreTVError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .noSourceConfigured: return "还没填影视源，去“我的”页填写自己的源地址"
+        case .noSourceConfigured: return "没有可用的影视源"
         case .invalidResponse: return "源站返回异常"
         case .network(let error): return error.localizedDescription
         case .noEpisodes: return "该片没有找到可播的分集"

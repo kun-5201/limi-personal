@@ -95,6 +95,39 @@ final class PlayerSession: ObservableObject {
         await loadPart(part)
     }
 
+    /// 画质优先点播（v1.0.21，CMS 路）：不再固定播详情里那条直链，
+    /// 而是按 4K → 1080P 最高码率 → 普通 1080P/720P 的梯子取片，
+    /// 每次取当前能拿到的最高画质；取不到高画质才回落，
+    /// 全部试完才报“没有可播的线路”。
+    /// 复用现有的解析器 + 看门狗 + 换线机制：梯子就是
+    /// juziEpisodeResolver，每 rung 一个内部 id（播不了记进失败集合，
+    /// 换线时跳过已试 rung、试下一 rung）；直链缓存先留空，
+    /// 让梯子从第一 rung 开始试（loadPart 里直链 map 为空时才调解析器）。
+    /// 切集时 loadPart 直接调同一个解析器，集名换算集号在闭包里现算。
+    func playBestQuality(
+        episodes: [LibreTVEpisode], part: String,
+        title: String, year: String?, video: LibreTVVideo
+    ) async {
+        guard !episodes.isEmpty else { return }
+        juziEpisodeResolver = nil
+        juziResolvedByPart = [:]
+        directVideo = video
+        group = PlayGroup(
+            play: "libretv-direct", play_zh: "影视源",
+            single_clarity_display: nil, oid: nil, part: episodes.map(\.name))
+        directURLsByPart = [:]
+        isDirectMode = true
+        let currentSourceID = video.source?.id
+        juziEpisodeResolver = { partName, excluding in
+            let partIndex = episodes.firstIndex(where: { $0.name == partName }) ?? 0
+            return await QualityLadder.nextCMSCandidate(
+                title: title, year: year, partIndex: partIndex,
+                directEpisodes: episodes, currentSourceID: currentSourceID,
+                excluding: excluding)
+        }
+        await loadPart(part)
+    }
+
     /// 默认路直连点播：分集地址不在 map 里（token 有时效，每集现解析），
     /// 切集/重播时走 juziEpisodeResolver 实时解析，解析出的地址缓存进 map。
     /// 与 playDirect 同样走 VLC 直连，不走 /app/video/play、不拉弹幕、
@@ -565,7 +598,6 @@ struct PlayerView: View {
     @State private var partSegment = 0
     @State private var showShare = false
     @State private var showMore = false
-    @State private var showCurrentSource = false
     @State private var showLogin = false
     @State private var danmuTimer = Timer.publish(every: 0.3, on: .main, in: .common).autoconnect()
 
@@ -691,28 +723,15 @@ struct PlayerView: View {
             .confirmationDialog("更多", isPresented: $showMore, titleVisibility: .hidden) {
                 // 直连模式（影视源）藏起收藏/下载：那两个调动漫共和国接口，
                 // 影视源的片子不在那个体系里，只会报错。
+                // 源不显示：更多菜单里没有“当前源”这一行。
                 if !session.isDirectMode {
                     Button("收藏") { Task { await toggleCollect() } }
                     Button("下载本集") { Task { await downloadCurrentPart() } }
-                }
-                // 直连模式（影视源）：当前这条走的是哪个源，点开确认。
-                // 只在更多菜单里有这一行，首页/搜索/详情页不显示来源名。
-                if session.isDirectMode, session.directVideo?.source != nil {
-                    Button("当前源") { showCurrentSource = true }
                 }
                 Button("复制标题") {
                     UIPasteboard.general.string = "\(session.video.name) - \(session.currentPart)"
                 }
                 Button("取消", role: .cancel) {}
-            }
-            .alert(
-                "当前源",
-                isPresented: $showCurrentSource,
-                presenting: session.directVideo?.source
-            ) { _ in
-                Button("知道了", role: .cancel) {}
-            } message: { source in
-                Text("\(source.name)\n\(source.baseURL)")
             }
     }
 

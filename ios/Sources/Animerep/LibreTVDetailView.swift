@@ -3,8 +3,8 @@ import SwiftUI
 /// 影视源详情页（个人版）：只展示 CMS 源给的信息 + 选集 + 现有 VLC 播放。
 ///
 /// 不走动漫共和国的详情/收藏/下载/弹幕/历史接口：播放用 PlayerSession 的
-/// 直连模式（playDirect），分集地址就是详情里解析出的 m3u8 直链；
-/// 电影只有一集也能播（“播放”按钮 + 一格选集）。
+/// 画质优先模式（playBestQuality），按 4K → 1080P 最高码率 → 普通
+/// 1080P/720P 的梯子取片；电影只有一集也能播（“播放”按钮 + 一格选集）。
 /// 播放器形态与 DetailView 同一套（内嵌 PlayerView + 真转方向全屏）。
 struct LibreTVDetailView: View {
     let video: LibreTVVideo
@@ -182,13 +182,11 @@ struct LibreTVDetailView: View {
                     .font(.animerepBody(size: AnimerepTokens.size14))
                     .foregroundColor(text2)
             }
-            Text(
-                isJuzi
-                    ? "播不了自动换线。"
-                    : "画质不保证 4K，多数源只有 1080P。"
-            )
-            .font(.animerepBody(size: AnimerepTokens.size13))
-            .foregroundColor(text2)
+            if isJuzi {
+                Text("播不了自动换线。")
+                    .font(.animerepBody(size: AnimerepTokens.size13))
+                    .foregroundColor(text2)
+            }
         }
         .padding(.horizontal)
     }
@@ -412,7 +410,11 @@ struct LibreTVDetailView: View {
         // 历史续播的时间点：起播这一刻才交给会话，loadPart 只消费一次。
         playerSession.pendingStartTime = pendingResumeTime
         pendingResumeTime = 0
-        Task { await playerSession.playDirect(episodes: detail.episodes, part: part) }
+        Task {
+            await playerSession.playBestQuality(
+                episodes: detail.episodes, part: part,
+                title: video.name, year: video.year, video: video)
+        }
     }
 
     /// 点播：先实时解析当前集（token 有时效，每集现解析），
@@ -435,13 +437,26 @@ struct LibreTVDetailView: View {
         Task {
             var resolved: JuziResolved?
             var resolvedName = part
-            for candidate in candidates {
-                if let hit = await JuziSource.resolveEpisode(
-                    detail: detail, episode: candidate, preferredLine: choice)
-                {
-                    resolved = hit
-                    resolvedName = JuziSource.episodeName(candidate)
-                    break
+            // 线路“自动”时先试洛雪 4K（4096×1716，高于 Juzi 自家 4K-3）；
+            // 没有/播不了再走 Juzi 自己的线路（含 4K-3）；手动选了线的
+            // 尊重用户选择，不插队。播不了时会话的换线机制会带着失败集合
+            // 重新解析，洛雪那 rung 被跳过、直接试 Juzi 的线。
+            if choice == .auto,
+                let lxyy = await QualityLadder.lxyyCandidate(
+                    title: video.name, year: video.year,
+                    partIndex: isMovie ? 0 : max(0, episode - 1))
+            {
+                resolved = lxyy
+                resolvedName = part
+            } else {
+                for candidate in candidates {
+                    if let hit = await JuziSource.resolveEpisode(
+                        detail: detail, episode: candidate, preferredLine: choice)
+                    {
+                        resolved = hit
+                        resolvedName = JuziSource.episodeName(candidate)
+                        break
+                    }
                 }
             }
             if let resolved {

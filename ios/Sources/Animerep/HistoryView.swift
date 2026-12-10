@@ -197,8 +197,7 @@ struct HistoryView: View {
                             name: item.name,
                             pic: item.pic,
                             part: item.part,
-                            timePoint: item.timePoint,
-                            sourceName: item.sourceName
+                            timePoint: item.timePoint
                         )
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -224,7 +223,7 @@ struct HistoryView: View {
         }
     }
 
-    private func historyRow(name: String, pic: String?, part: String?, timePoint: Int?, sourceName: String? = nil) -> some View {
+    private func historyRow(name: String, pic: String?, part: String?, timePoint: Int?) -> some View {
         HStack(spacing: 12) {
             CoverImage(urlString: pic, aspect: 3.0 / 4.0)
                 .frame(width: 54)
@@ -245,13 +244,8 @@ struct HistoryView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
-                    // 本机影视历史：记的是哪个源播的，行里直接显示，
-                    // 不用进播放页也能确认来源。
-                    if let sourceName, !sourceName.isEmpty {
-                        Text(sourceName)
-                            .font(.caption)
-                            .foregroundColor(AnimerepTokens.accent)
-                    }
+                    // 源名不显示：历史行只显示片名/集数/看到哪，
+                    // 源只在内部留着（点按续播时靠它回同一源的详情）。
                 }
             }
             Spacer()
