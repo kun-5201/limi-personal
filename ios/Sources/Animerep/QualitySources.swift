@@ -43,15 +43,16 @@ func withTimeout<T>(_ seconds: Double, _ operation: @escaping () async throws ->
 /// 枪版过滤（v1.0.23）：自动取片不播枪版。
 ///
 /// 匹配规则（只认标记，不认单个字）：
-/// - “枪版”“抢先版”按词组匹配：《空枪》这种只带“枪”字的正常片名
-///   不含“枪版”二字，不受影响；
+/// - “枪版”“抢版”“抢先版”按词组匹配：《空枪》这种只带“枪”字的正常片名
+///   不含“枪版”二字，不受影响；“抢版”是枪版的另一种叫法，和“抢先版”
+///   并列，都算枪版类；
 /// - “HDTS”“HDTC”直接匹配；
 /// - “CAM”“TS”“TC”只认独立标记（前后都不是英文字母）：
 ///   “CAM版”“TS-720P”“[TC]”算枪版，“Cameron”“Camera”“BTC”
 ///   这种嵌在英文单词里的不算。
 enum CamFilter {
     static func isCam(_ text: String) -> Bool {
-        if text.contains("枪版") || text.contains("抢先版") { return true }
+        if text.contains("枪版") || text.contains("抢版") || text.contains("抢先版") { return true }
         let upper = text.uppercased()
         if upper.contains("HDTS") || upper.contains("HDTC") { return true }
         return hasToken(upper, token: "CAM")
