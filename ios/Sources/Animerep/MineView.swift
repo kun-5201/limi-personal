@@ -89,7 +89,7 @@ struct MineView: View {
                 }
 
                 // 源不显示：“我的”页不列内置源清单、不显示当前在用的源，
-                // 也不留自己填源的输入框——不填就用内置的（默认如意），
+                // 也不留自己填源的输入框——不填就用内置的（默认魔都），
                 // 播放按画质梯子自动在内置源之间切换（见 QualitySources.swift）。
                 Section {
                     if api.isLoggedIn {

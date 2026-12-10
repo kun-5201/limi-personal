@@ -299,7 +299,7 @@ struct LocalHistoryItem: Codable, Identifiable {
     var vodId: String? = nil
     var typeName: String? = nil
     var cateType: Int? = nil
-    /// 影视（直连）才有：这条是用哪个源播的（管理页显示名，如“如意”）
+    /// 影视（直连）才有：这条是用哪个源播的（管理页显示名，如“魔都”）
     /// 和源地址（续播时详情必须走同一源拿，不同源的 vod_id 可能撞号）。
     /// 动漫（旧数据）全是 nil；历史行里显示源名。
     var sourceName: String? = nil

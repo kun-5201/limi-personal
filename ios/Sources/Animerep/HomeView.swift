@@ -575,7 +575,7 @@ struct HomeView: View {
             isLoadingMore = true
         }
         do {
-            // 内置如意后 CMS 路永远有源（没填用内置如意），不再回落默认路；
+            // 内置魔都后 CMS 路永远有源（没填用内置魔都），不再回落默认路；
             // 旧机存着 "juzi" 的仍走默认路（Juzi 代码保留）。
             let provider = LibreTVProvider(
                 rawValue: UserDefaults.standard.string(forKey: "limi.libretv.provider") ?? "cms") ?? .cms

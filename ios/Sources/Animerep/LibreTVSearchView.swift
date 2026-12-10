@@ -7,7 +7,7 @@ import SwiftUI
 struct LibreTVSearchView: View {
     /// 影视源提供方（本机存着，搜索页与分类页共用同一选择，
     /// 界面上不显示选择器，默认走 CMS 路）。
-    /// 内置如意后 CMS 路永远有源（没填用内置如意），不再回落默认路；
+    /// 内置魔都后 CMS 路永远有源（没填用内置魔都），不再回落默认路；
     /// 旧机存着 "juzi" 的仍走默认路（Juzi 代码保留）。
     @AppStorage("limi.libretv.provider") private var providerRaw = "cms"
     private var provider: LibreTVProvider {

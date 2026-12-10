@@ -1,17 +1,25 @@
 import CryptoKit
 import Foundation
 
-/// 画质优先取片（v1.0.21）：电影电视剧不再固定死一个源播，
+/// 画质优先取片（v1.0.24）：电影电视剧不再固定死一个源播，
 /// 而是每次按实际能拿到的最高画质取：
-/// 4K（洛雪TV Bilibili 4096×1716）→ 1080P 最高码率（片库备用线
-/// 1920×1080/2.11Mbps）→ 当前详情的 CMS 直链（1920×800 档）
-/// → 其他内置 CMS 源同标题 → 简云 → 麒麟；取不到高画质才回落，
-/// 全部试完才报“没有可播的线路”。
-/// v1.0.23：影视只留 4K 和 1080P，720P（简云 covip 线）不要，
-/// 不列、不自动播、不回落；没有 4K 也没有 1080P 才报没有可播线路。
+/// 4K（洛雪TV：B站 4096×1716、无名4K QQ 3840×1610）→ 1080P
+/// （789 QQ 1920×804、CMS 直链 1920×800 档、其他内置 CMS 源
+/// 同标题）→ 解析回落（937 解析、默认解析/麒麟兜底）；
+/// 取不到高画质才回落，全部试完才报“没有可播的线路”。
+/// v1.0.23：影视只留 4K 和 1080P，720P 不要，不列、不自动播、
+/// 不回落；没有 4K 也没有 1080P 才报没有可播线路。
+/// v1.0.24：75 条 CMS 全删，只留截图“普通线路”里的 4 条
+/// （魔都、电影天堂、360资源、ikun）+ 自营巨量 1 条；
+/// 片库、简云两级删掉；新增无名4K（QQ 真 4K）、789（QQ 1080P）、
+/// 937 解析；闪电（要 RSA-OAEP+AES-GCM 加密 POST + 浏览器指纹，
+/// 未实测通）与无名（只到分享页、已验线仅 540P，低于 1080P 底线）
+/// 不接；臻享、蓝光、洛雪备用、麒麟 mv83mv2y、洛雪聚合、m1907
+/// 实测不可用，不接。注意：limi 里的“麒麟” rung 是默认解析
+/// svip.qlplayer.cyou，不是截图上的“麒麟”按钮（mv83mv2y）。
 ///
 /// 多多自建真 4K（HEVC 3840×1610）要 WASM 解码 + 限时 auth_key +
-/// AES-128，Swift 里实现 WASM 运行时不可行，v1.0.21 不做，留下一版。
+/// AES-128，Swift 里实现 WASM 运行时不可行，不做。
 ///
 /// 动漫走动漫共和国那路不变（这里只管电影电视剧）。
 /// 源名/源地址只在内部流转（换线、历史续播路由用），界面上不显示。
@@ -150,7 +158,7 @@ func allMatches(pattern: String, in text: String) -> [(String, String)] {
     }
 }
 
-// MARK: - 洛雪TV Bilibili 真 4K（4096×1716，唯一真 4K 路）
+// MARK: - 洛雪TV 真 4K（B站 4096×1716 + 无名4K QQ 3840×1610）
 
 /// 洛雪TV（tv.lxyy.club）官方解析路：PoW 人机验证 → session →
 /// 详情拿每集 playback_grant → json-player 拿 authorization →
@@ -218,10 +226,12 @@ enum LxyySource {
                     platformURLs.append(ep.url)
                 }
             }
-            // Bilibili（4096×1716 DASH）优先，其次 QQ、优酷。
+            // Bilibili（4096×1716 DASH）优先，其次无名4K QQ
+            //（3840×1610 HEVC，真 4K）、QQ、优酷。
             // 爱奇艺没有对应的 json 路由，地址留给麒麟 rung。
             for (group, route) in [
                 ("bilibili", "official_musbpyqz"),
+                ("qq", "official_mx0bc9vn"),
                 ("qq", "official_musbpyqz"),
                 ("youku", "official_mxc8lzvc"),
             ] {
@@ -234,6 +244,59 @@ enum LxyySource {
             guard !platformURLs.isEmpty else { throw QualityError.notFound }
             return LxyyAttempt(playbackURL: nil, platformURLs: platformURLs)
         }
+    }
+
+    /// 789 解析（QQ 1080P，route official_mwieue15）：与洛雪4K
+    /// 同一套流程（gate→session→grant→json-player→json-parse），
+    /// 只解析 QQ 组。实测《空枪》QQ：腾讯 CDN m3u8，
+    /// H.264 1920×804 24fps 约 1.34Mbps。B站那条是原生 MP4 直链
+    /// （云速网盘，直拉 403 播不了），不试。
+    /// gate 出滑块时 allowSliderPrompt=true 才弹验证页。
+    static func resolve789(
+        title: String, year: String?, partIndex: Int, allowCam: Bool = false,
+        allowSliderPrompt: Bool = false
+    ) async -> String? {
+        guard await ensureAccess(
+            allowSliderPrompt: allowSliderPrompt,
+            verificationKey: allowSliderPrompt ? "789|\(title)|\(partIndex)" : nil)
+        else { return nil }
+        return await withTimeout(20) {
+            let hits = try await search(title: title)
+            guard let hit = TitleMatch.pick(
+                hits, name: \.name, year: \.year, title: title, videoYear: year,
+                allowCam: allowCam)
+            else { throw QualityError.notFound }
+            let groups = try await detail(id: hit.id)
+            guard let ep = episode(groups["qq"], partIndex: partIndex) else {
+                throw QualityError.notFound
+            }
+            return try await parseEpisode(ep, route: "official_mwieue15")
+        }
+    }
+
+    /// 平台原地址（不解析直链）：gate + 搜索 + 详情，
+    /// 返回各平台（bilibili/qq/youku/qiyi）该集的原地址，
+    /// 供 937 解析与麒麟 rung 用。解析直链失败时也调它补地址。
+    static func platformURLs(
+        title: String, year: String?, partIndex: Int, allowCam: Bool = false
+    ) async -> [String] {
+        guard await ensureAccess() else { return [] }
+        return await withTimeout(20) {
+            let hits = try await search(title: title)
+            guard let hit = TitleMatch.pick(
+                hits, name: \.name, year: \.year, title: title, videoYear: year,
+                allowCam: allowCam)
+            else { throw QualityError.notFound }
+            let groups = try await detail(id: hit.id)
+            var urls: [String] = []
+            for group in ["bilibili", "qq", "youku", "qiyi"] {
+                if let ep = episode(groups[group], partIndex: partIndex) {
+                    urls.append(ep.url)
+                }
+            }
+            guard !urls.isEmpty else { throw QualityError.notFound }
+            return urls
+        } ?? []
     }
 
     /// 集号取集：单集（电影）取唯一那集；多集按位置取，越界取最后一集。
@@ -488,16 +551,15 @@ enum LxyySource {
     }
 }
 
-// MARK: - 片库备用线（本批码率最高的 1080P：1920×1080/2.11Mbps）
+// MARK: - 937 解析（平台地址 → CMS 直链）
 
-/// 片库（4k01.pianku.online）：站内搜索 HTML → 详情页找“备用线路”
-/// 的 sid → /lxart/entry.php（带 Referer）拿签名 token（base64 JSON，
-/// 约 10 分钟有效）解出直链 m3u8。分片 sign 约 2 小时有效，
-/// 须播前现取、不可缓存。实测《空枪》备用线 1920×1080 真 1080P。
-enum PiankuSource {
-    static let base = "https://4k01.pianku.online"
-    private static let userAgent =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+/// 937 解析（jx.937937.online）：纯 GET API，无登录、无 gate。
+/// GET /api.php?action=resolve&url=<平台地址> → {status:"ready",
+/// stream_url}，一次回 CMS 直链（实测《空枪》回电影天堂直链）。
+/// 本质是平台地址翻译成 CMS 直链，画质就是 CMS 那档（约 1080P）；
+/// dytt 链本机 403（CDN 按区域拦），手机待验。
+enum Parse937Resolver {
+    static let base = "https://jx.937937.online"
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
@@ -506,234 +568,46 @@ enum PiankuSource {
         return URLSession(configuration: config)
     }()
 
-    struct Hit {
-        let id: String
-        let name: String
-    }
-
-    static func resolve(
-        title: String, year: String?, partIndex: Int, allowCam: Bool = false
-    ) async -> String? {
-        await withTimeout(16) {
-            let hits = try await search(title: title)
-            guard let hit = TitleMatch.pick(
-                hits, name: { $0.name }, year: { _ in nil }, title: title, videoYear: year,
-                allowCam: allowCam)
-            else { throw QualityError.notFound }
-            let nid = partIndex + 1
-            // 先试 sid=2（本站固定线路顺序里备用线路通常是第 2 条）；
-            // 解出的不是 m3u8 时拉详情页找“备用”对应的 sid 再试。
-            if let url = try? await entryTokenURL(id: hit.id, sid: 2, nid: nid),
-                url.contains(".m3u8")
-            {
+    /// 逐个试平台原地址，返回第一条解析出的直链。
+    static func resolve(platformURLs: [String]) async -> String? {
+        for platformURL in platformURLs {
+            if let url = await resolveOne(platformURL: platformURL) {
                 return url
-            }
-            let sid = try await backupLineSID(id: hit.id)
-            guard sid != 2 else { throw QualityError.notFound }
-            let url = try await entryTokenURL(id: hit.id, sid: sid, nid: nid)
-            guard url.contains(".m3u8") else { throw QualityError.notFound }
-            return url
-        }
-    }
-
-    /// 平台原地址（sid=1 腾讯线 token 解出的 v.qq.com 等），留给麒麟 rung。
-    static func platformURLs(
-        title: String, partIndex: Int, allowCam: Bool = false
-    ) async -> [String] {
-        await withTimeout(12) {
-            let hits = try await search(title: title)
-            guard let hit = TitleMatch.pick(
-                hits, name: \.name, year: { _ in nil }, title: title, videoYear: nil,
-                allowCam: allowCam)
-            else { throw QualityError.notFound }
-            let url = try await entryTokenURL(id: hit.id, sid: 1, nid: partIndex + 1)
-            guard url.contains("v.qq.com") || url.contains("youku.com")
-                || url.contains("iqiyi.com") || url.contains("bilibili.com")
-            else { throw QualityError.notFound }
-            return [url]
-        } ?? []
-    }
-
-    /// 站内搜索：/vodsearch/<关键词>-------------.html，
-    /// 结果是 /voddetail/<id>.html" title="<片名>"。
-    private static func search(title: String) async throws -> [Hit] {
-        guard let encoded = title.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-            let url = URL(string: base + "/vodsearch/" + encoded + "-------------.html")
-        else { throw QualityError.invalidResponse }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-            let html = String(data: data, encoding: .utf8)
-        else { throw QualityError.invalidResponse }
-        return allMatches(pattern: #"/voddetail/(\d+)\.html" title="([^"]+)""#, in: html)
-            .map { Hit(id: $0.0, name: $0.1) }
-    }
-
-    /// 详情页线路 tab：data-target="playlist-<sid>">线路名；
-    /// 找名字含“备用”的 sid（《空枪》是 2）。
-    private static func backupLineSID(id: String) async throws -> Int {
-        guard let url = URL(string: base + "/voddetail/" + id + ".html") else {
-            throw QualityError.invalidResponse
-        }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-            let html = String(data: data, encoding: .utf8)
-        else { throw QualityError.invalidResponse }
-        for (sid, name) in allMatches(pattern: #"data-target="playlist-(\d+)">([^<]+)"#, in: html) {
-            if name.contains("备用"), let sidInt = Int(sid) { return sidInt }
-        }
-        throw QualityError.notFound
-    }
-
-    /// /lxart/entry.php?id=&sid=&nid=（Referer 必须是播放页）→
-    /// 返回的 HTML 里有一段 base64 JSON token，解出 url 字段。
-    private static func entryTokenURL(id: String, sid: Int, nid: Int) async throws -> String {
-        guard var components = URLComponents(string: base + "/lxart/entry.php") else {
-            throw QualityError.invalidResponse
-        }
-        components.queryItems = [
-            URLQueryItem(name: "id", value: id),
-            URLQueryItem(name: "sid", value: String(sid)),
-            URLQueryItem(name: "nid", value: String(nid)),
-        ]
-        guard let url = components.url else { throw QualityError.invalidResponse }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(
-            base + "/vodplay/\(id)-\(sid)-\(nid).html", forHTTPHeaderField: "Referer")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-            let html = String(data: data, encoding: .utf8)
-        else { throw QualityError.invalidResponse }
-        guard let regex = try? NSRegularExpression(pattern: #"eyJ[A-Za-z0-9+/=_-]{40,}"#) else {
-            throw QualityError.invalidResponse
-        }
-        let range = NSRange(html.startIndex..., in: html)
-        for match in regex.matches(in: html, range: range) {
-            guard let tokenRange = Range(match.range, in: html) else { continue }
-            let token = String(html[tokenRange])
-            guard let json = decodeBase64JSON(token),
-                let urlString = json["url"] as? String, urlString.hasPrefix("http")
-            else { continue }
-            return urlString
-        }
-        throw QualityError.notFound
-    }
-
-    /// base64（标准或 URL 安全）→ JSON 字典。
-    private static func decodeBase64JSON(_ token: String) -> [String: Any]? {
-        var padded = token
-        padded += String(repeating: "=", count: (4 - token.count % 4) % 4)
-        let variants = [padded, padded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")]
-        for variant in variants {
-            if let data = Data(base64Encoded: variant),
-                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            {
-                return json
             }
         }
         return nil
     }
-}
 
-// MARK: - 简云（极速追剧）解析
-
-/// 简云影视（jisuzhuiju.com）：站内搜索 HTML 拿 vodId →
-/// GET /api/play-url?vodId=&playFrom=<线路>&index= 现取 m3u8，
-/// 无登录、无 token。直链每次变、auth_key 短时效，须播前现取。
-/// 实测《空枪》最好的是 qq 线 1920×804（0.76Mbps）；bfzy 已死、
-/// jsm3u8 连不上，不试。covip 是芒果 720P（1280×536），v1.0.23 起
-/// 影视只留 4K 和 1080P，720P 不试、不列、不回落。
-enum JianyunSource {
-    static let base = "https://jisuzhuiju.com"
-    private static let userAgent =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 8
-        config.timeoutIntervalForResource = 16
-        return URLSession(configuration: config)
-    }()
-
-    /// 线路按画质排：qq（1920×804）→ youku → qiyi → bilibili。
-    /// covip 是芒果 720P，v1.0.23 起不要（影视只留 4K 和 1080P）。
-    static let linesInOrder = ["qq", "youku", "qiyi", "bilibili"]
-
-    /// 一次搜索、按顺序试各线路，返回第一个解析出的（线路名，地址）；
-    /// excluding 里是已试过且播不了的 rung id（"jianyun-<线路>"）。
-    /// allowCam=false（默认）时枪版标题不取；onlyCam=true 时只取枪版标题
-    ///（“只剩枪版”的探查用）。
-    static func resolveAnyLine(
-        title: String, year: String?, partIndex: Int, excluding: Set<String>,
-        allowCam: Bool = false, onlyCam: Bool = false
-    ) async -> (line: String, url: String)? {
-        await withTimeout(18) {
-            let hits = try await search(title: title)
-            guard let hit = TitleMatch.pick(
-                hits, name: { $0.name }, year: { _ in nil }, title: title, videoYear: year,
-                allowCam: allowCam || onlyCam)
-            else { throw QualityError.notFound }
-            guard !onlyCam || CamFilter.isCam(hit.name) else { throw QualityError.notFound }
-            for line in linesInOrder where !excluding.contains("jianyun-" + line) {
-                if let url = try? await playURL(vodId: hit.id, line: line, index: partIndex + 1) {
-                    return (line, url)
-                }
+    private static func resolveOne(platformURL: String) async -> String? {
+        await withTimeout(12) {
+            guard var components = URLComponents(string: base + "/api.php") else {
+                throw QualityError.invalidResponse
             }
-            throw QualityError.notFound
+            components.queryItems = [
+                URLQueryItem(name: "action", value: "resolve"),
+                URLQueryItem(name: "url", value: platformURL),
+            ]
+            guard let url = components.url else { throw QualityError.invalidResponse }
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            request.setValue(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                (top["status"] as? String) == "ready",
+                let streamURL = top["stream_url"] as? String, streamURL.hasPrefix("http")
+            else { throw QualityError.invalidResponse }
+            return streamURL
         }
-    }
-
-    /// 站内搜索：/search?keyword=，结果是
-    /// /detail/<id>.html" class="search-item-title …>片名。
-    private static func search(title: String) async throws -> [(id: String, name: String)] {
-        guard var components = URLComponents(string: base + "/search") else {
-            throw QualityError.invalidResponse
-        }
-        components.queryItems = [URLQueryItem(name: "keyword", value: title)]
-        guard let url = components.url else { throw QualityError.invalidResponse }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-            let html = String(data: data, encoding: .utf8)
-        else { throw QualityError.invalidResponse }
-        return allMatches(
-            pattern: #"/detail/(\d+)\.html" class="search-item-title[^>]*>([^<]+)"#, in: html)
-    }
-
-    /// GET /api/play-url?vodId=&playFrom=&index= → {code:200, url}。
-    private static func playURL(vodId: String, line: String, index: Int) async throws -> String {
-        guard var components = URLComponents(string: base + "/api/play-url") else {
-            throw QualityError.invalidResponse
-        }
-        components.queryItems = [
-            URLQueryItem(name: "vodId", value: vodId),
-            URLQueryItem(name: "playFrom", value: line),
-            URLQueryItem(name: "index", value: String(index)),
-        ]
-        guard let url = components.url else { throw QualityError.invalidResponse }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-            let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            (top["code"] as? Int) == 200,
-            let playURL = top["url"] as? String, playURL.hasPrefix("http")
-        else { throw QualityError.invalidResponse }
-        return playURL
     }
 }
 
-// MARK: - 麒麟解析（最后一 rung，与简云 qq 线同源文件）
+// MARK: - 麒麟解析（最后一 rung）
 
 /// 麒麟解析（svip.qlplayer.cyou）：取播放器页拿 apiToken（192 字符，
 /// 单次有效）+ cookie → GET api/resolve.php?token= 拿 m3u8。
-/// 实测《空枪》1920×804（0.76Mbps），与简云 qq 线同一份腾讯源文件，
-/// 只是 CDN 前端不同；所以只放最后当兜底。
+/// 实测《空枪》1920×804（0.76Mbps）；只放最后当兜底。
 enum QilinResolver {
     static let base = "https://svip.qlplayer.cyou"
 
@@ -801,12 +675,12 @@ enum QilinResolver {
 /// 换线时跳过它、试下一 rung；解析失败的 rung 当次直接跳过。
 enum QualityLadder {
     static let lxyyID = "lxyy-4k"
-    static let piankuID = "pianku-1080p"
+    static let lxyy789ID = "lxyy-789"
     static let cmsDirectID = "cms-direct"
+    static let parse937ID = "parse-937"
     static let qilinID = "qilin"
 
     static func cmsOtherID(_ sourceID: String) -> String { "cms-" + sourceID }
-    static func jianyunID(_ line: String) -> String { "jianyun-" + line }
 
     static func nextCMSCandidate(
         title: String, year: String?, partIndex: Int,
@@ -815,7 +689,7 @@ enum QualityLadder {
     ) async -> JuziResolved? {
         var platformURLs: [String] = []
 
-        // 1. 洛雪TV Bilibili 真 4K（4096×1716）。
+        // 1. 洛雪TV 真 4K（B站 4096×1716、无名4K QQ 3840×1610）。
         // gate 出滑块时这里弹验证页（用户正等着播）：用户手动滑完
         // 回来继续 4K；点跳过/超时则这级作罢、往下回落。
         if !excluding.contains(lxyyID) {
@@ -830,16 +704,13 @@ enum QualityLadder {
             }
         }
 
-        // 2. 片库备用线（本批码率最高的 1080P：1920×1080/2.11Mbps）。
-        if !excluding.contains(piankuID) {
-            if let url = await PiankuSource.resolve(
-                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+        // 2. 789 QQ 1080P（1920×804）。
+        if !excluding.contains(lxyy789ID) {
+            if let url = await LxyySource.resolve789(
+                title: title, year: year, partIndex: partIndex, allowCam: allowCam,
+                allowSliderPrompt: true)
             {
-                return JuziResolved(url: url, source: piankuID, sourceCN: "1080P", is4K: false)
-            }
-            if platformURLs.isEmpty {
-                platformURLs = await PiankuSource.platformURLs(
-                    title: title, partIndex: partIndex, allowCam: allowCam)
+                return JuziResolved(url: url, source: lxyy789ID, sourceCN: "1080P", is4K: false)
             }
         }
 
@@ -867,34 +738,24 @@ enum QualityLadder {
             }
         }
 
-        // 4b. 成人源第二阶段：成人片名只在成人源里，普通源都匹配不到时
-        // 再试成人源（最多 2 个，同样精确匹配、同样记失败 rung）。
-        // 没有这段，排在回落顺序末尾的成人源永远试不到。
-        for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).filter({
-            LibreTVSource.adultSourceIDs.contains($0.id)
-        }).prefix(2) {
-            let rung = cmsOtherID(source.id)
-            if excluding.contains(rung) { continue }
-            if let url = await LibreTVSource.resolveEpisodeURL(
-                title: title, year: year, partIndex: partIndex, source: source,
-                allowCam: allowCam)
-            {
-                return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
+        // 5. 937 解析：平台原地址 → CMS 直链（约 1080P）。
+        // 平台地址不足时先补取一次（洛雪搜索 + 详情）。
+        if !excluding.contains(parse937ID) {
+            if platformURLs.isEmpty {
+                platformURLs = await LxyySource.platformURLs(
+                    title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+            }
+            if let url = await Parse937Resolver.resolve(platformURLs: platformURLs) {
+                return JuziResolved(url: url, source: parse937ID, sourceCN: "1080P", is4K: false)
             }
         }
 
-        // 5. 简云解析（qq 1920×804 起；covip 是 720P，v1.0.23 起不试）。
-        if let hit = await JianyunSource.resolveAnyLine(
-            title: title, year: year, partIndex: partIndex, excluding: excluding,
-            allowCam: allowCam)
-        {
-            return JuziResolved(
-                url: hit.url, source: jianyunID(hit.line),
-                sourceCN: "1080P", is4K: false)
-        }
-
-        // 6. 麒麟解析（须平台原地址；与简云 qq 线同源，只当兜底）。
+        // 6. 麒麟解析（默认解析 svip.qlplayer.cyou，须平台原地址，只当兜底）。
         if !excluding.contains(qilinID) {
+            if platformURLs.isEmpty {
+                platformURLs = await LxyySource.platformURLs(
+                    title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+            }
             for platformURL in platformURLs {
                 if let url = await QilinResolver.resolve(platformURL: platformURL) {
                     return JuziResolved(url: url, source: qilinID, sourceCN: "1080P", is4K: false)
@@ -907,8 +768,7 @@ enum QualityLadder {
     /// 画质面板用：并行解析全部 rung，返回每档实际能拿到的候选
     ///（按梯子顺序排，同画质只留第一个——面板列的是档位，不是源）。
     /// 枪版不进这里（allowCam=false）；播失败的 rung（excluding 里）
-    /// 也不列。麒麟与简云 qq 线同源文件，简云已列 1080P 时不再单试；
-    /// 1080P 档一位都没有时才试麒麟兜底。
+    /// 也不列。1080P 档一位都没有时才试 937 与麒麟兜底。
     static func allCandidates(
         title: String, year: String?, partIndex: Int,
         directEpisodes: [LibreTVEpisode], currentSourceID: String?,
@@ -929,12 +789,12 @@ enum QualityLadder {
                     return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
                 }
             }
-            if !excluding.contains(piankuID) {
+            if !excluding.contains(lxyy789ID) {
                 group.addTask {
-                    guard let url = await PiankuSource.resolve(
+                    guard let url = await LxyySource.resolve789(
                         title: title, year: year, partIndex: partIndex)
                     else { return nil }
-                    return JuziResolved(url: url, source: piankuID, sourceCN: "1080P", is4K: false)
+                    return JuziResolved(url: url, source: lxyy789ID, sourceCN: "1080P", is4K: false)
                 }
             }
             group.addTask {
@@ -947,26 +807,7 @@ enum QualityLadder {
                         return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
                     }
                 }
-                for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).filter({
-                    LibreTVSource.adultSourceIDs.contains($0.id)
-                }).prefix(2) {
-                    let rung = cmsOtherID(source.id)
-                    if excluding.contains(rung) { continue }
-                    if let url = await LibreTVSource.resolveEpisodeURL(
-                        title: title, year: year, partIndex: partIndex, source: source)
-                    {
-                        return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
-                    }
-                }
                 return nil
-            }
-            group.addTask {
-                guard let hit = await JianyunSource.resolveAnyLine(
-                    title: title, year: year, partIndex: partIndex, excluding: excluding)
-                else { return nil }
-                return JuziResolved(
-                    url: hit.url, source: jianyunID(hit.line),
-                    sourceCN: "1080P", is4K: false)
             }
             var out: [JuziResolved] = []
             for await item in group {
@@ -981,14 +822,13 @@ enum QualityLadder {
                 url: directEpisodes[partIndex].url,
                 source: cmsDirectID, sourceCN: "1080P", is4K: false))
         }
-        // 按梯子顺序排：4K → 片库 → 直链 → 其他源 → 简云。
+        // 按梯子顺序排：4K → 789 → 直链 → 其他源 → 937 → 麒麟。
         let rank: [String: Int] = [
-            lxyyID: 0, piankuID: 1, cmsDirectID: 2, qilinID: 5,
+            lxyyID: 0, lxyy789ID: 1, cmsDirectID: 2, parse937ID: 4, qilinID: 5,
         ]
         func rankOf(_ item: JuziResolved) -> Int {
             if let r = rank[item.source] { return r }
             if item.source.hasPrefix("cms-") { return 3 }
-            if item.source.hasPrefix("jianyun-") { return 4 }
             return 9
         }
         ordered.append(contentsOf: found)
@@ -1002,24 +842,26 @@ enum QualityLadder {
         where item.sourceCN != "720P" && seenLabels.insert(item.sourceCN).inserted {
             deduped.append(item)
         }
-        // 1080P 档一位都没有：试麒麟兜底（与简云 qq 线同源，只当替补）。
+        // 1080P 档一位都没有：试 937 与麒麟兜底。
         // 平台原地址平时不取（洛雪那路 PoW + 搜索 + 详情整套重跑一次
         // 要 20 秒），只有这里需要时才调一次。
-        if !deduped.contains(where: { $0.sourceCN == "1080P" }),
-           !excluding.contains(qilinID)
-        {
-            if !excluding.contains(lxyyID) {
-                platformURLs = await LxyySource.resolve4K(
-                    title: title, year: year, partIndex: partIndex)?.platformURLs ?? []
-                if platformURLs.isEmpty {
-                    platformURLs = await PiankuSource.platformURLs(title: title, partIndex: partIndex)
-                }
+        if !deduped.contains(where: { $0.sourceCN == "1080P" }) {
+            if platformURLs.isEmpty {
+                platformURLs = await LxyySource.platformURLs(
+                    title: title, year: year, partIndex: partIndex)
             }
-            for platformURL in platformURLs {
-                if let url = await QilinResolver.resolve(platformURL: platformURL) {
-                    deduped.append(JuziResolved(
-                        url: url, source: qilinID, sourceCN: "1080P", is4K: false))
-                    break
+            if !excluding.contains(parse937ID),
+               let url = await Parse937Resolver.resolve(platformURLs: platformURLs)
+            {
+                deduped.append(JuziResolved(
+                    url: url, source: parse937ID, sourceCN: "1080P", is4K: false))
+            } else if !excluding.contains(qilinID) {
+                for platformURL in platformURLs {
+                    if let url = await QilinResolver.resolve(platformURL: platformURL) {
+                        deduped.append(JuziResolved(
+                            url: url, source: qilinID, sourceCN: "1080P", is4K: false))
+                        break
+                    }
                 }
             }
         }
@@ -1029,7 +871,7 @@ enum QualityLadder {
     /// 只剩枪版时的探查：自动梯子全灭（allowCam=false 时）才调，
     /// 返回第一条枪版候选（sourceCN 标“枪版”），供画质面板标明、
     /// 让用户自己决定播不播；找不到回 nil（界面照实报没有可播线路）。
-    /// 顺序：当前详情本身 → 其他 CMS 源 → 简云。
+    /// 顺序：当前详情本身 → 其他 CMS 源。
     static func camOnlyCandidate(
         title: String, year: String?, partIndex: Int,
         directEpisodes: [LibreTVEpisode], currentSourceID: String?
@@ -1049,24 +891,6 @@ enum QualityLadder {
                 return JuziResolved(
                     url: url, source: cmsOtherID(source.id), sourceCN: "枪版", is4K: false)
             }
-        }
-        for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).filter({
-            LibreTVSource.adultSourceIDs.contains($0.id)
-        }).prefix(2) {
-            if let url = await LibreTVSource.resolveEpisodeURL(
-                title: title, year: year, partIndex: partIndex, source: source,
-                allowCam: true, onlyCam: true)
-            {
-                return JuziResolved(
-                    url: url, source: cmsOtherID(source.id), sourceCN: "枪版", is4K: false)
-            }
-        }
-        if let hit = await JianyunSource.resolveAnyLine(
-            title: title, year: year, partIndex: partIndex, excluding: [],
-            allowCam: true, onlyCam: true)
-        {
-            return JuziResolved(
-                url: hit.url, source: jianyunID(hit.line), sourceCN: "枪版", is4K: false)
         }
         return nil
     }
