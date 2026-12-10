@@ -124,7 +124,7 @@ struct MineView: View {
                 // 内置源：点一行切到那个源用；点垃圾桶删掉它（删了就不再用，
                 // 重启还保持删除状态）；“恢复默认”清掉自定义源 + 恢复全部
                 // 被删的内置源、回到如意。“当前”标的是正在用的源。
-                Section("内置源", content: {
+                Section {
                     if builtInList.isEmpty {
                         Text("已全部删除")
                             .foregroundColor(.secondary)
@@ -161,9 +161,11 @@ struct MineView: View {
                         sourceInput = LibreTVSource.effectiveBaseURL ?? ""
                         reloadSources()
                     }
-                }, footer: {
+                } header: {
+                    Text("内置源")
+                } footer: {
                     Text("当前在用：\(currentSourceName)")
-                })
+                }
 
                 Section {
                     if api.isLoggedIn {
