@@ -439,10 +439,9 @@ enum PiankuSource {
                 return url
             }
             let sid = try await backupLineSID(id: hit.id)
-            guard sid != 2,
-                let url = try await entryTokenURL(id: hit.id, sid: sid, nid: nid),
-                url.contains(".m3u8")
-            else { throw QualityError.notFound }
+            guard sid != 2 else { throw QualityError.notFound }
+            let url = try await entryTokenURL(id: hit.id, sid: sid, nid: nid)
+            guard url.contains(".m3u8") else { throw QualityError.notFound }
             return url
         }
     }
@@ -453,9 +452,9 @@ enum PiankuSource {
             let hits = try await search(title: title)
             guard let hit = TitleMatch.pick(hits, name: \.name, year: { _ in nil }, title: title, videoYear: nil)
             else { throw QualityError.notFound }
-            guard let url = try await entryTokenURL(id: hit.id, sid: 1, nid: partIndex + 1),
-                url.contains("v.qq.com") || url.contains("youku.com")
-                    || url.contains("iqiyi.com") || url.contains("bilibili.com")
+            let url = try await entryTokenURL(id: hit.id, sid: 1, nid: partIndex + 1)
+            guard url.contains("v.qq.com") || url.contains("youku.com")
+                || url.contains("iqiyi.com") || url.contains("bilibili.com")
             else { throw QualityError.notFound }
             return [url]
         } ?? []
