@@ -24,7 +24,7 @@ struct LibreTVSearchView: View {
     @State private var errorMessage: String?
 
     private var hasSource: Bool {
-        provider == .juzi || !LibreTVSource.effectiveBaseURL.isEmpty
+        provider == .juzi || LibreTVSource.effectiveBaseURL != nil
     }
 
     private let columns = [

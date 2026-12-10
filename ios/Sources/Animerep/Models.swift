@@ -299,6 +299,11 @@ struct LocalHistoryItem: Codable, Identifiable {
     var vodId: String? = nil
     var typeName: String? = nil
     var cateType: Int? = nil
+    /// 影视（直连）才有：这条是用哪个源播的（管理页显示名，如“如意”）
+    /// 和源地址（续播时详情必须走同一源拿，不同源的 vod_id 可能撞号）。
+    /// 动漫（旧数据）全是 nil；历史行里显示源名。
+    var sourceName: String? = nil
+    var sourceBaseURL: String? = nil
 
     /// 显式 init：带默认值的属性不进合成 memberwise init，
     /// 不写这个 PlayerView 直连分支的 11 参调用编不过。
@@ -306,7 +311,8 @@ struct LocalHistoryItem: Codable, Identifiable {
         vid: Int, name: String, pic: String?, play: String, part: String,
         timePoint: Int, updatedAt: Date,
         providerRaw: String? = nil, vodId: String? = nil,
-        typeName: String? = nil, cateType: Int? = nil
+        typeName: String? = nil, cateType: Int? = nil,
+        sourceName: String? = nil, sourceBaseURL: String? = nil
     ) {
         self.vid = vid
         self.name = name
@@ -319,6 +325,8 @@ struct LocalHistoryItem: Codable, Identifiable {
         self.vodId = vodId
         self.typeName = typeName
         self.cateType = cateType
+        self.sourceName = sourceName
+        self.sourceBaseURL = sourceBaseURL
     }
 
     /// 去重键：同一部片同一集只留最新一条。动漫（旧数据）按 vid 认，

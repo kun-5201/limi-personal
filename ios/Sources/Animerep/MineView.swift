@@ -12,6 +12,10 @@ struct MineView: View {
     @FocusState private var sourceFieldFocused: Bool
     /// 进页时只从已保存值加载一次输入框（.task 会重跑就盖掉用户刚贴的地址）。
     @State private var sourceLoaded = false
+    /// 内置源列表（没被删掉的）+ 当前在用的源 id：删/切/恢复后刷新。
+    @State private var builtInList: [LibreTVSourceInfo] = []
+    @State private var currentSourceID: String? = nil
+    @State private var currentSourceName = ""
     /// 下载播放的会话（点下载行时新建；全屏播，关掉即停）。
     @State private var downloadSession: PlayerSession?
 
@@ -96,8 +100,9 @@ struct MineView: View {
                 }
 
                 // 影视源：用户自己粘贴源地址，只存本机 UserDefaults，
-                // 不上传、不分享、不写进代码。不填时用内置如意；
-                // 填了用填的；清除后回内置如意。输入框里显示实际用的源。
+                // 不上传、不分享、不写进代码。填了用填的（保存后立即切过去）；
+                // 不填时用内置源（默认如意）；清除后回内置源。
+                // 输入框里显示实际用的源。
                 Section("影视源") {
                     TextField("粘贴源地址", text: $sourceInput)
                         .textInputAutocapitalization(.never)
@@ -114,6 +119,50 @@ struct MineView: View {
                             clearSource()
                         }
                     }
+                }
+
+                // 内置源：点一行切到那个源用；点垃圾桶删掉它（删了就不再用，
+                // 重启还保持删除状态）；“恢复默认”清掉自定义源 + 恢复全部
+                // 被删的内置源、回到如意。“当前”标的是正在用的源。
+                Section("内置源") {
+                    if builtInList.isEmpty {
+                        Text("已全部删除")
+                            .foregroundColor(.secondary)
+                    }
+                    ForEach(builtInList, id: \.id) { source in
+                        HStack {
+                            Button {
+                                LibreTVSource.setActiveBuiltIn(id: source.id)
+                                reloadSources()
+                            } label: {
+                                HStack {
+                                    Text(source.name)
+                                    if currentSourceID == source.id {
+                                        Text("当前")
+                                            .font(.caption)
+                                            .fontWeight(.semibold)
+                                            .foregroundColor(AnimerepTokens.accent)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            Spacer()
+                            Button(role: .destructive) {
+                                LibreTVSource.deleteBuiltIn(id: source.id)
+                                reloadSources()
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Button("恢复默认") {
+                        LibreTVSource.restoreDefaultSources()
+                        sourceInput = LibreTVSource.effectiveBaseURL ?? ""
+                        reloadSources()
+                    }
+                } footer: {
+                    Text("当前在用：\(currentSourceName)")
                 }
 
                 Section {
@@ -189,9 +238,10 @@ struct MineView: View {
             .task {
                 // 只加载一次：进页重跑会盖掉用户刚贴的地址。
                 if !sourceLoaded {
-                    sourceInput = LibreTVSource.effectiveBaseURL
+                    sourceInput = LibreTVSource.effectiveBaseURL ?? ""
                     sourceLoaded = true
                 }
+                reloadSources()
                 if api.isLoggedIn, api.currentUser == nil {
                     _ = try? await api.userInfo()
                 }
@@ -221,13 +271,23 @@ struct MineView: View {
         }
         guard LibreTVSource.normalizeBaseURL(raw) != nil else { return }
         LibreTVSource.saveBaseURL(raw)
-        sourceInput = LibreTVSource.effectiveBaseURL
+        sourceInput = LibreTVSource.effectiveBaseURL ?? raw
+        reloadSources()
     }
 
     private func clearSource() {
         sourceFieldFocused = false
         LibreTVSource.clearBaseURL()
-        sourceInput = LibreTVSource.effectiveBaseURL
+        sourceInput = LibreTVSource.effectiveBaseURL ?? ""
+        reloadSources()
+    }
+
+    /// 刷新内置源列表 + 当前在用的源（删/切/恢复/保存/清除后调）。
+    private func reloadSources() {
+        builtInList = LibreTVSource.activeBuiltInSources
+        let current = LibreTVSource.currentSource
+        currentSourceID = current?.id
+        currentSourceName = current?.name ?? "无"
     }
 
     private func avatarView(urlString: String?) -> some View {

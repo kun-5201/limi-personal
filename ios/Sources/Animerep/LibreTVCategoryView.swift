@@ -29,7 +29,7 @@ struct LibreTVCategoryView: View {
     @State private var nextServerPage = 1
 
     private var hasSource: Bool {
-        provider == .juzi || !LibreTVSource.effectiveBaseURL.isEmpty
+        provider == .juzi || LibreTVSource.effectiveBaseURL != nil
     }
 
     private let columns = [

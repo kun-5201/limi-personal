@@ -473,7 +473,9 @@ final class PlayerSession: ObservableObject {
                 providerRaw: direct.provider.rawValue,
                 vodId: direct.vodId,
                 typeName: direct.typeName,
-                cateType: direct.cateType
+                cateType: direct.cateType,
+                sourceName: direct.source?.name,
+                sourceBaseURL: direct.source?.baseURL
             ))
             return
         }
@@ -563,6 +565,7 @@ struct PlayerView: View {
     @State private var partSegment = 0
     @State private var showShare = false
     @State private var showMore = false
+    @State private var showCurrentSource = false
     @State private var showLogin = false
     @State private var danmuTimer = Timer.publish(every: 0.3, on: .main, in: .common).autoconnect()
 
@@ -692,10 +695,24 @@ struct PlayerView: View {
                     Button("收藏") { Task { await toggleCollect() } }
                     Button("下载本集") { Task { await downloadCurrentPart() } }
                 }
+                // 直连模式（影视源）：当前这条走的是哪个源，点开确认。
+                // 只在更多菜单里有这一行，首页/搜索/详情页不显示来源名。
+                if session.isDirectMode, session.directVideo?.source != nil {
+                    Button("当前源") { showCurrentSource = true }
+                }
                 Button("复制标题") {
                     UIPasteboard.general.string = "\(session.video.name) - \(session.currentPart)"
                 }
                 Button("取消", role: .cancel) {}
+            }
+            .alert(
+                "当前源",
+                isPresented: $showCurrentSource,
+                presenting: session.directVideo?.source
+            ) { _ in
+                Button("知道了", role: .cancel) {}
+            } message: { source in
+                Text("\(source.name)\n\(source.baseURL)")
             }
     }
 

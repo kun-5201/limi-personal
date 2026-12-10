@@ -7,17 +7,43 @@ import Foundation
 /// 详情回 vod_play_url，格式是 $$$ 分线路、# 分集、$ 后是地址，
 /// 优先取含 .m3u8 的线路，兜底再从 vod_content 里提取 m3u8。
 ///
-/// 内置默认源：如意（用户 2026-12-10 定要内置，取代 2026-12-09
-/// “不用焊死在软件里面”的决定）。没填源时默认用如意；用户自己在
-/// “我的”页填的源优先；清除后回内置如意。源地址只在运行时用，
-/// 界面不显示来源名。
+/// 内置源（用户 2026-12-10 定全部内置，取代 2026-12-09
+/// “不用焊死在软件里面”的决定）：如意默认首选，其余 12 个（红牛、
+/// 爱奇艺、极速、火狐、猫眼、速博、新浪、虎牙、U酷、无尽、非凡、
+/// 光速、电影天堂；新浪与速博同一后端，共 13 个后端、14 个地址）
+/// 做备选，可在“我的”页切换。用户自己填的源优先于内置源；
+/// 内置源可在“我的”页删除（删了就不再用，重启保持删除状态），
+/// “恢复默认”清掉自定义源 + 恢复全部内置源、回到如意。
+/// 源名只在“我的”页源管理里显示，首页/搜索/详情/播放页不显示来源名；
+/// 播放页“更多 → 当前源”、历史记录里能确认当前这条走的是哪个源。
 enum LibreTVSource {
-    /// 内置默认源（如意，苹果 CMS；实测最好：仙逆 170 集，
+    /// 内置源：id（本机存激活/删除状态用）、管理页显示名、CMS 地址。
+    /// 如意排第一，默认首选（实测最好：仙逆 170 集，
     /// 第 1 集 1920x816 1080P m3u8 直链无加密）。
-    static let builtInBaseURL = "https://cj.rycjapi.com/api.php/provide/vod/"
+    static let builtInSources: [LibreTVSourceInfo] = [
+        LibreTVSourceInfo(id: "ruyi", name: "如意", baseURL: "https://cj.rycjapi.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "hongniu", name: "红牛", baseURL: "https://www.hongniuzy2.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "iqiyi", name: "爱奇艺", baseURL: "https://iqiyizyapi.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "jisu", name: "极速", baseURL: "https://jszyapi.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "huohu", name: "火狐", baseURL: "https://hhzyapi.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "maoyan", name: "猫眼", baseURL: "https://api.maoyanapi.top/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "subo", name: "速博", baseURL: "https://subocaiji.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "xinlang", name: "新浪", baseURL: "http://api.xinlangapi.com/xinlangapi.php/provide/vod/"),
+        LibreTVSourceInfo(id: "huya", name: "虎牙", baseURL: "https://www.huyaapi.com/api.php/provide/vod/from/hym3u8/"),
+        LibreTVSourceInfo(id: "uku", name: "U酷", baseURL: "https://api.ukuapi88.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "wujin", name: "无尽", baseURL: "https://api.wujinapi.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "feifan", name: "非凡", baseURL: "http://cj.ffzyapi.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "guangsu", name: "光速", baseURL: "https://api.guangsuapi.com/api.php/provide/vod/"),
+        LibreTVSourceInfo(id: "dytt", name: "电影天堂", baseURL: "http://caiji.dyttzyapi.com/api.php/provide/vod/"),
+    ]
 
     /// 本机存储键：只存用户自己填的源地址，不进代码、不进 Git。
     static let storeKey = "limi.libretv.baseURL"
+    /// 本机存储键：用户删掉的内置源 id 列表（重启保持删除状态）。
+    static let deletedBuiltInIDsKey = "limi.libretv.deletedBuiltInIDs"
+    /// 本机存储键：当前在用的源 id（内置源 id，或 "custom" 表示用户填的源；
+    /// 没存时默认如意）。
+    static let activeSourceIDKey = "limi.libretv.activeSourceID"
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
@@ -62,7 +88,7 @@ enum LibreTVSource {
 
     /// 用户已填的源地址（归一化后）；没填返回 nil。
     /// 注意：这只是用户自己填的值，不是实际用的地址；
-    /// 实际用的地址看 effectiveBaseURL（没填时回内置如意）。
+    /// 实际用的地址看 currentSource（没填时走内置源）。
     static var configuredBaseURL: String? {
         guard let saved = UserDefaults.standard.string(forKey: storeKey),
             let normalized = normalizeBaseURL(saved)
@@ -70,25 +96,100 @@ enum LibreTVSource {
         return normalized
     }
 
-    /// 实际用的源地址：用户填的优先，没填用内置如意；永远非空。
-    /// 用户清除自己填的源后，这里回到内置如意，不会变回“没源”。
-    static var effectiveBaseURL: String {
-        configuredBaseURL ?? builtInBaseURL
+    /// 用户删掉的内置源 id 集合。
+    static var deletedBuiltInIDs: Set<String> {
+        get {
+            Set(UserDefaults.standard.stringArray(forKey: deletedBuiltInIDsKey) ?? [])
+        }
+        set {
+            UserDefaults.standard.set(Array(newValue), forKey: deletedBuiltInIDsKey)
+        }
+    }
+
+    /// 没被删掉的内置源（按内置顺序，如意第一）。
+    static var activeBuiltInSources: [LibreTVSourceInfo] {
+        let deleted = deletedBuiltInIDs
+        return builtInSources.filter { !deleted.contains($0.id) }
+    }
+
+    /// 当前在用的源 id：内置源 id，或 "custom"（用户填的源）；没存过是 nil。
+    static var activeSourceID: String? {
+        get { UserDefaults.standard.string(forKey: activeSourceIDKey) }
+        set {
+            if let id = newValue {
+                UserDefaults.standard.set(id, forKey: activeSourceIDKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: activeSourceIDKey)
+            }
+        }
+    }
+
+    /// 当前在用的源：用户填的源（激活时）优先；否则按激活的内置源，
+    /// 没激活过默认如意；激活的内置源被删了就回第一个没删的；
+    /// 全部内置源都被删光且没填自定义源时返回 nil（没源可用）。
+    static var currentSource: LibreTVSourceInfo? {
+        if activeSourceID == "custom", let custom = configuredBaseURL {
+            return LibreTVSourceInfo(id: "custom", name: "自定义源", baseURL: custom)
+        }
+        if let activeID = activeSourceID,
+            let hit = activeBuiltInSources.first(where: { $0.id == activeID })
+        {
+            return hit
+        }
+        return activeBuiltInSources.first
+    }
+
+    /// 实际用的源地址；没源可用时返回 nil（全部内置源被删光且没填自定义源）。
+    static var effectiveBaseURL: String? {
+        currentSource?.baseURL
+    }
+
+    /// 切换到某个内置源（管理页点按）。
+    static func setActiveBuiltIn(id: String) {
+        guard builtInSources.contains(where: { $0.id == id }) else { return }
+        activeSourceID = id
+    }
+
+    /// 删掉一个内置源：删了就不再用；删的正好是当前在用的源时，
+    /// 激活回到第一个没删的（默认如意）。
+    static func deleteBuiltIn(id: String) {
+        var deleted = deletedBuiltInIDs
+        deleted.insert(id)
+        deletedBuiltInIDs = deleted
+        if activeSourceID == id {
+            activeSourceID = nil
+        }
+    }
+
+    /// 恢复默认：清掉自定义源 + 恢复全部被删的内置源 + 回到如意。
+    static func restoreDefaultSources() {
+        UserDefaults.standard.removeObject(forKey: storeKey)
+        UserDefaults.standard.removeObject(forKey: deletedBuiltInIDsKey)
+        activeSourceID = nil
     }
 
     static func saveBaseURL(_ raw: String) {
         guard let normalized = normalizeBaseURL(raw) else { return }
         UserDefaults.standard.set(normalized, forKey: storeKey)
+        // 填了自定义源就切过去用它。
+        activeSourceID = "custom"
     }
 
     static func clearBaseURL() {
         UserDefaults.standard.removeObject(forKey: storeKey)
+        // 清掉自定义源后回到内置源（默认如意）。
+        if activeSourceID == "custom" {
+            activeSourceID = nil
+        }
+    }
+
+    private static func requireSource() throws -> LibreTVSourceInfo {
+        guard let source = currentSource else { throw LibreTVError.noSourceConfigured }
+        return source
     }
 
     private static func requireBaseURL() throws -> String {
-        // 内置如意后永远有源：用户没填也回内置如意，不再抛 noSourceConfigured。
-        // 保留 throws 是为了不改所有调用点的 try，错误分支已走不到。
-        effectiveBaseURL
+        try requireSource().baseURL
     }
 
     // MARK: - 通用请求
@@ -129,13 +230,14 @@ enum LibreTVSource {
     // MARK: - 搜索
 
     /// 搜索：{base}?ac=videolist&wd=关键词&pg=1（只取第 1 页）。
+    /// 结果带上查的是哪个源（详情和播放页“当前源”靠它确认）。
     static func search(keyword: String, page: Int = 1) async throws -> [LibreTVVideo] {
-        let base = try requireBaseURL()
+        let source = try requireSource()
         let key = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return [] }
         let json = try await fetchJSON(
-            base: base, query: ["ac": "videolist", "wd": key, "pg": String(page)])
-        return parseSearchList(json)
+            base: source.baseURL, query: ["ac": "videolist", "wd": key, "pg": String(page)])
+        return parseSearchList(json, source: source)
     }
 
     // MARK: - 分类（电影 / 电视剧）
@@ -143,8 +245,8 @@ enum LibreTVSource {
     /// 分类树：{base}?ac=list，取 class 数组（type_id、type_name、type_pid）。
     /// 源没给分类接口时返回空数组，调用方走 type_name 兜底。
     static func categories() async throws -> [LibreTVSourceCategory] {
-        let base = try requireBaseURL()
-        let json = try await fetchJSON(base: base, query: ["ac": "list"])
+        let source = try requireSource()
+        let json = try await fetchJSON(base: source.baseURL, query: ["ac": "list"])
         guard let top = json as? [String: Any],
             let raw = top["class"] as? [[String: Any]]
         else { return [] }
@@ -187,15 +289,15 @@ enum LibreTVSource {
     /// 该分类的列表：{base}?ac=videolist&t={type_id}&pg={页}，
     /// 多个 type_id 并行拉、按 vod_id 去重，单个 id 失败只丢该 id 的结果。
     static func videoList(typeIDs: [String], page: Int = 1) async throws -> [LibreTVVideo] {
-        let base = try requireBaseURL()
+        let source = try requireSource()
         let merged = await withTaskGroup(of: [LibreTVVideo].self) { group in
             for typeId in typeIDs {
                 group.addTask {
                     guard let json = try? await fetchJSON(
-                        base: base,
+                        base: source.baseURL,
                         query: ["ac": "videolist", "t": typeId, "pg": String(page)])
                     else { return [] }
-                    return parseSearchList(json)
+                    return parseSearchList(json, source: source)
                 }
             }
             var all: [LibreTVVideo] = []
@@ -208,9 +310,9 @@ enum LibreTVSource {
 
     /// 不筛选的列表：{base}?ac=videolist&pg={页}（分类兜底用）。
     static func videoListUnfiltered(page: Int = 1) async throws -> [LibreTVVideo] {
-        let base = try requireBaseURL()
-        let json = try await fetchJSON(base: base, query: ["ac": "videolist", "pg": String(page)])
-        return parseSearchList(json)
+        let source = try requireSource()
+        let json = try await fetchJSON(base: source.baseURL, query: ["ac": "videolist", "pg": String(page)])
+        return parseSearchList(json, source: source)
     }
 
     /// 按 type_name 把列表分成电影 / 电视剧（源没给分类接口时的兜底）：
@@ -239,8 +341,7 @@ enum LibreTVSource {
         if category == .netflix {
             return try await search(keyword: "Netflix", page: page)
         }
-        let base = try requireBaseURL()
-        _ = base
+        _ = try requireSource()
         if let categories = try? await categories(), !categories.isEmpty {
             let ids = resolveCategoryIDs(from: categories)
             let wanted = category == .movie ? ids.movie : ids.tv
@@ -258,12 +359,15 @@ enum LibreTVSource {
     /// 详情：先走列表接口 {base}?ac=videolist&ids={vod_id}，
     /// 拿不到播放地址时再试 {base}?ac=detail&ids={vod_id}（同为 CMS 通用接口，
     /// 返回形态一致）；两处都没有分集时报错。
-    static func detail(vodId: String) async throws -> LibreTVDetail {
-        let base = try requireBaseURL()
+    /// source 是列表页那条片子记的源：详情必须走同一源拿（不同源的
+    /// vod_id 可能撞号）；没传时用当前在用的源。
+    static func detail(vodId: String, source: LibreTVSourceInfo? = nil) async throws -> LibreTVDetail {
+        let resolved = source ?? (try requireSource())
+        let base = resolved.baseURL
         for action in ["videolist", "detail"] {
             guard let json = try? await fetchJSON(
                 base: base, query: ["ac": action, "ids": vodId]),
-                let parsed = parseDetail(json), !parsed.episodes.isEmpty
+                let parsed = parseDetail(json, source: resolved), !parsed.episodes.isEmpty
             else { continue }
             return parsed
         }
@@ -273,7 +377,8 @@ enum LibreTVSource {
     // MARK: - 解析（纯函数，与 LibreTV cms-parser 同格式）
 
     /// 搜索/列表响应 → 统一结果列表。list 为 null 时视为空结果，不报错。
-    static func parseSearchList(_ json: Any) -> [LibreTVVideo] {
+    /// source 是查的是哪个源，记进每条片子里（详情/播放页靠它确认来源）。
+    static func parseSearchList(_ json: Any, source: LibreTVSourceInfo? = nil) -> [LibreTVVideo] {
         guard let top = json as? [String: Any] else { return [] }
         guard let list = top["list"] as? [[String: Any]] else { return [] }
         return list.compactMap { item in
@@ -288,13 +393,14 @@ enum LibreTVSource {
                 year: stringValue(item["vod_year"]),
                 area: stringValue(item["vod_area"]),
                 typeName: item["type_name"] as? String,
-                remarks: stringValue(item["vod_remarks"]))
+                remarks: stringValue(item["vod_remarks"]),
+                source: source)
         }
     }
 
     /// 详情响应 → 统一详情。分集先从 vod_play_url 取，取不到再从
     /// vod_content 里提取 m3u8 直链（集名兜底为“正片”/“第 N 集”）。
-    static func parseDetail(_ json: Any) -> LibreTVDetail? {
+    static func parseDetail(_ json: Any, source: LibreTVSourceInfo? = nil) -> LibreTVDetail? {
         guard let top = json as? [String: Any],
             let list = top["list"] as? [[String: Any]],
             let vod = list.first
@@ -307,7 +413,8 @@ enum LibreTVSource {
             year: stringValue(vod["vod_year"]),
             area: stringValue(vod["vod_area"]),
             typeName: vod["type_name"] as? String,
-            remarks: stringValue(vod["vod_remarks"]))
+            remarks: stringValue(vod["vod_remarks"]),
+            source: source)
         var episodes = extractEpisodes(from: (vod["vod_play_url"] as? String) ?? "")
         if episodes.isEmpty {
             let urls = extractM3U8URLs(from: (vod["vod_content"] as? String) ?? "")
@@ -397,6 +504,16 @@ enum LibreTVProvider: String, Hashable {
     }
 }
 
+/// 一个影视源：id（本机存激活/删除状态用）、管理页显示名、CMS 地址。
+/// 搜出来/播的每条片子都带着它，详情、播放页“当前源”、历史记录
+/// 靠它确认这条走的是哪个源。只在“我的”页源管理里显示名字，
+/// 首页/搜索/详情页不显示来源名。
+struct LibreTVSourceInfo: Hashable {
+    let id: String
+    let name: String
+    let baseURL: String
+}
+
 /// 影视源搜索/列表里的一部片子（vod_id 是源站的字符串 id）。
 struct LibreTVVideo: Identifiable, Hashable {
     let vodId: String
@@ -412,11 +529,15 @@ struct LibreTVVideo: Identifiable, Hashable {
     /// 短剧 24；另一条路没有，留 nil，电影改按 typeName 含“电影”认）。
     /// 详情页靠它认电影：电影只显示一个“播放”按钮，不显示选集网格。
     let cateType: Int?
+    /// 这条片子是哪个源查出来的（默认路的片子是 nil；另一条路的片子
+    /// 搜出来时就记上，详情必须走同一源拿，播起来才能确认来源）。
+    let source: LibreTVSourceInfo?
 
     init(
         vodId: String, name: String, pic: String? = nil, year: String? = nil,
         area: String? = nil, typeName: String? = nil, remarks: String? = nil,
-        provider: LibreTVProvider = .cms, cateType: Int? = nil
+        provider: LibreTVProvider = .cms, cateType: Int? = nil,
+        source: LibreTVSourceInfo? = nil
     ) {
         self.vodId = vodId
         self.name = name
@@ -427,6 +548,7 @@ struct LibreTVVideo: Identifiable, Hashable {
         self.remarks = remarks
         self.provider = provider
         self.cateType = cateType
+        self.source = source
     }
 
     var id: String { vodId }

@@ -197,7 +197,8 @@ struct HistoryView: View {
                             name: item.name,
                             pic: item.pic,
                             part: item.part,
-                            timePoint: item.timePoint
+                            timePoint: item.timePoint,
+                            sourceName: item.sourceName
                         )
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -223,7 +224,7 @@ struct HistoryView: View {
         }
     }
 
-    private func historyRow(name: String, pic: String?, part: String?, timePoint: Int?) -> some View {
+    private func historyRow(name: String, pic: String?, part: String?, timePoint: Int?, sourceName: String? = nil) -> some View {
         HStack(spacing: 12) {
             CoverImage(urlString: pic, aspect: 3.0 / 4.0)
                 .frame(width: 54)
@@ -243,6 +244,13 @@ struct HistoryView: View {
                         Text("看到 \(formatTime(timePoint))")
                             .font(.caption)
                             .foregroundColor(.secondary)
+                    }
+                    // 本机影视历史：记的是哪个源播的，行里直接显示，
+                    // 不用进播放页也能确认来源。
+                    if let sourceName, !sourceName.isEmpty {
+                        Text(sourceName)
+                            .font(.caption)
+                            .foregroundColor(AnimerepTokens.accent)
                     }
                 }
             }
@@ -284,13 +292,25 @@ struct HistoryView: View {
     /// 本机影视历史行 → 导航目标：按存的 provider/vodId 拼回
     /// LibreTVVideo，进影视详情页续播。不是影视（旧动漫数据）回 nil，
     /// 调用方走原来的 HistoryPlayTarget 进动漫详情。
+    /// 存了源地址时把源也带上：详情必须走同一源拿（不同源的 vod_id
+    /// 可能撞号），续播才不会串到别的源去。
     private func libreTVTarget(for item: LocalHistoryItem) -> HistoryLibreTVTarget? {
         guard item.isLibreTV, let vodId = item.vodId else { return nil }
         let provider = LibreTVProvider(rawValue: item.providerRaw ?? "") ?? .juzi
+        let source: LibreTVSourceInfo?
+        if let baseURL = item.sourceBaseURL, !baseURL.isEmpty {
+            source = LibreTVSourceInfo(
+                id: item.sourceName ?? "custom",
+                name: item.sourceName ?? "自定义源",
+                baseURL: baseURL)
+        } else {
+            source = nil
+        }
         return HistoryLibreTVTarget(
             video: LibreTVVideo(
                 vodId: vodId, name: item.name, pic: item.pic,
-                typeName: item.typeName, provider: provider, cateType: item.cateType),
+                typeName: item.typeName, provider: provider, cateType: item.cateType,
+                source: source),
             part: item.part.isEmpty ? nil : item.part,
             resumeTime: item.timePoint)
     }

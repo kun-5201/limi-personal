@@ -385,7 +385,7 @@ struct LibreTVDetailView: View {
             }
         } else {
             do {
-                detail = try await LibreTVSource.detail(vodId: video.vodId)
+                detail = try await LibreTVSource.detail(vodId: video.vodId, source: video.source)
                 selectedPart = detail?.episodes.first?.name
             } catch {
                 errorMessage = error.localizedDescription
