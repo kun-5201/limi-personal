@@ -1,6 +1,7 @@
 import CoreGraphics
 import CryptoKit
 import Foundation
+import ImageIO
 
 /// 画质优先取片（v1.0.24）：电影电视剧不再固定死一个源播，
 /// 而是每次按实际能拿到的最高画质取：
