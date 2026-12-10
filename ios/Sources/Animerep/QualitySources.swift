@@ -751,6 +751,21 @@ enum QualityLadder {
             }
         }
 
+        // 4b. 成人源第二阶段：成人片名只在成人源里，普通源都匹配不到时
+        // 再试成人源（最多 2 个，同样精确匹配、同样记失败 rung）。
+        // 没有这段，排在回落顺序末尾的成人源永远试不到。
+        for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).filter({
+            LibreTVSource.adultSourceIDs.contains($0.id)
+        }).prefix(2) {
+            let rung = cmsOtherID(source.id)
+            if excluding.contains(rung) { continue }
+            if let url = await LibreTVSource.resolveEpisodeURL(
+                title: title, year: year, partIndex: partIndex, source: source)
+            {
+                return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
+            }
+        }
+
         // 5. 简云解析（qq 1920×804 起，covip 720P 垫底）。
         if let hit = await JianyunSource.resolveAnyLine(
             title: title, year: year, partIndex: partIndex, excluding: excluding)

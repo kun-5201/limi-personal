@@ -7,9 +7,9 @@ import Foundation
 /// 详情回 vod_play_url，格式是 $$$ 分线路、# 分集、$ 后是地址，
 /// 优先取含 .m3u8 的线路，兜底再从 vod_content 里提取 m3u8。
 ///
-/// 内置源（v1.0.21，用户定全部内置）：西瓜影视 74 条里的影视类
-/// 39 条 + 创享 1 条，共 40 条；另保留旧版非凡地址（cj.ffzyapi.com，
-/// 不在 74 条里），合计 41 条。如意默认首选。源全埋进软件、界面上
+/// 内置源（v1.0.22：西瓜影视 74 条全埋——影视类 39 条 + 成人源
+/// 33 条 + 创享 1 条 + 荐片 1 条；另保留旧版非凡地址（cj.ffzyapi.com，
+/// 不在 74 条里），合计 75 条。如意默认首选。源全埋进软件、界面上
 /// 一个源都不显示（“我的”页不列源清单、不显示当前源，播放页“更多”
 /// 里没有“当前源”，历史里不显示源名）；源的内部逻辑保留：内置源全在、
 /// 默认如意、电影电视剧按画质梯子自动切换（见 QualitySources.swift）。
@@ -19,7 +19,11 @@ enum LibreTVSource {
     /// 内置源：id（本机存激活/删除状态用）、内部名、CMS 地址。
     /// 如意排第一，默认首选（实测最好：仙逆 170 集，
     /// 第 1 集 1920x816 1080P m3u8 直链无加密）。
-    /// 35 条成人源排除（与 limi 无关）；荐片不是标准 CMS，不埋。
+    /// v1.0.21 曾排除 35 条成人源（与 limi 无关），v1.0.22 全补回：
+    /// 成人源与其它源一样走搜索回落、标题精确匹配、画质梯子，
+    /// 不单独开入口、不单独显示。荐片也埋进来了，但它搜词被忽略
+    /// （实测搜“空枪”回无关的前 10 条），所以不进回落搜索（见
+    /// searchIgnoredIDs，与最大/最大点播、百度云/艾旦同类处理）。
     static let builtInSources: [LibreTVSourceInfo] = [
         LibreTVSourceInfo(id: "ruyi", name: "如意", baseURL: "https://cj.rycjapi.com/api.php/provide/vod/"),
         LibreTVSourceInfo(id: "hongniu", name: "红牛", baseURL: "https://www.hongniuzy2.com/api.php/provide/vod/"),
@@ -62,6 +66,40 @@ enum LibreTVSource {
         LibreTVSourceInfo(id: "suoni", name: "索尼", baseURL: "https://suoniapi.com/api.php/provide/vod"),
         LibreTVSourceInfo(id: "yinghua", name: "樱花", baseURL: "https://m3u8.apiyhzy.com/api.php/provide/vod"),
         LibreTVSourceInfo(id: "chuangxiang", name: "创享", baseURL: "https://ys.cxkjg.cn/api/provide/vod"),
+        LibreTVSourceInfo(id: "madou", name: "麻豆视频", baseURL: "https://91md.me/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "aivin", name: "AIvin", baseURL: "http://lbapiby.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "s155", name: "155资源", baseURL: "https://155api.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "yutu", name: "玉兔资源", baseURL: "https://apiyutu.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "fanhao", name: "番号资源", baseURL: "http://fhapi9.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "lsb", name: "老色逼", baseURL: "https://apilsbzy1.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "xiaoji", name: "小鸡资源", baseURL: "https://api.xiaojizy.live/provide/vod"),
+        LibreTVSourceInfo(id: "hsck", name: "黄色仓库", baseURL: "https://hsckzy.xyz/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "danaizi", name: "大奶子", baseURL: "https://apidanaizi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "jkun", name: "jkun资源", baseURL: "https://jkunzyapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "lebo", name: "乐播资源", baseURL: "https://lbapi9.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "naixiang", name: "奶香资源", baseURL: "https://Naixxzy.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "senlin", name: "森林资源", baseURL: "https://beiyong.slapibf.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "lajiao", name: "辣椒资源", baseURL: "https://apilj.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "shayu", name: "鲨鱼资源", baseURL: "https://shayuapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "doudou", name: "豆豆资源", baseURL: "https://api.douapi.cc/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "didi", name: "滴滴资源", baseURL: "https://api.ddapi.cc/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "heiliao", name: "黑料资源", baseURL: "https://www.heiliaozyapi.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "baiwan", name: "百万资源", baseURL: "https://api.bwzyz.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "taohua", name: "桃花资源", baseURL: "https://thzy1.me/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "jingpin", name: "精品资源", baseURL: "https://www.jingpinx.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "ck", name: "CK资源", baseURL: "https://ckzy.me/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "souav", name: "souavZY", baseURL: "https://api.souavzyw.net/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "xibao", name: "细胞资源", baseURL: "https://www.xxibaozyw.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "xiangjiao", name: "香蕉资源", baseURL: "https://www.xiangjiaozyw.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "meishaonv", name: "美少女", baseURL: "https://www.msnii.com/api/json.php"),
+        LibreTVSourceInfo(id: "huangav", name: "黄AVZY", baseURL: "https://www.pgxdy.com/api/json.php"),
+        LibreTVSourceInfo(id: "baipiao", name: "白嫖资源", baseURL: "https://www.kxgav.com/api/json.php"),
+        LibreTVSourceInfo(id: "xingba", name: "杏吧资源", baseURL: "https://xingba222.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "dadi", name: "大地资源", baseURL: "https://dadiapi.com/feifei"),
+        LibreTVSourceInfo(id: "semao", name: "色猫资源", baseURL: "https://caiji.semaozy.net/inc/apijson_vod.php/provide/vod"),
+        LibreTVSourceInfo(id: "aosika", name: "奥斯卡", baseURL: "https://aosikazy.com/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "siwa", name: "丝袜资源", baseURL: "https://siwazyw.tv/api.php/provide/vod"),
+        LibreTVSourceInfo(id: "jianpian", name: "荐片", baseURL: "https://www.kanmovie.com.cn/api/jianpian"),
     ]
 
     /// 回落搜索 / 画质梯子“其他源” rung 的优先顺序（本机 2026-12-10
@@ -76,10 +114,30 @@ enum LibreTVSource {
         "piaoling", "douban", "maotai", "kuaiche", "shandian",
         "wolong", "wangwang", "yinghua", "suoni", "yaya",
         "wangwang2", "chuangxiang",
+        // 成人源（v1.0.22 补回）：排在最后，普通源先试。
+        "madou", "aivin", "s155", "yutu", "fanhao", "lsb", "xiaoji",
+        "hsck", "danaizi", "jkun", "lebo", "naixiang", "senlin",
+        "lajiao", "shayu", "doudou", "didi", "heiliao", "baiwan",
+        "taohua", "jingpin", "ck", "souav", "xibao", "xiangjiao",
+        "meishaonv", "huangav", "baipiao", "xingba", "dadi", "semao",
+        "aosika", "siwa", "jianpian",
     ]
 
     /// 不进回落搜索的内置源 id（搜词被忽略或代理不通，见上）。
-    static let searchIgnoredIDs: Set<String> = ["zuida", "zuida2", "baidu", "aidan"]
+    static let searchIgnoredIDs: Set<String> = ["zuida", "zuida2", "baidu", "aidan", "jianpian"]
+
+    /// 成人源 id（西瓜 74 条里的 🔞 组，v1.0.22 补回）：
+    /// 成人内容只在成人源里，普通源搜不到；搜索回落与梯子第 4 rung
+    /// 先试前面的普通源，没结果时再试成人源（见 search 与 QualityLadder），
+    /// 这样成人片名也能搜到、播到；普通片名不受影响。
+    static let adultSourceIDs: [String] = [
+        "madou", "aivin", "s155", "yutu", "fanhao", "lsb", "xiaoji",
+        "hsck", "danaizi", "jkun", "lebo", "naixiang", "senlin",
+        "lajiao", "shayu", "doudou", "didi", "heiliao", "baiwan",
+        "taohua", "jingpin", "ck", "souav", "xibao", "xiangjiao",
+        "meishaonv", "huangav", "baipiao", "xingba", "dadi", "semao",
+        "aosika", "siwa",
+    ]
 
     /// 回落用的源：没被删的内置源（排除当前源与搜词被忽略的），
     /// 按 fallbackSearchOrder 排，没排进来的按内置顺序缀在后面。
@@ -294,6 +352,19 @@ enum LibreTVSource {
         let first = try await search(keyword: key, page: page, source: source)
         if page == 1, first.isEmpty {
             for alt in fallbackSources(excludingCurrent: source.id).prefix(3) {
+                if let hit = await withTimeout(6, {
+                    try await search(keyword: key, page: 1, source: alt)
+                }), !hit.isEmpty {
+                    return hit
+                }
+            }
+            // 成人源第二阶段：成人内容只在成人源里，普通源都搜不到时
+            // 再试成人源（同样每源 6 秒封顶、最多 3 个）；普通片名不受
+            // 影响（成人源对普通片名回空）。没有这段，排在回落顺序末尾
+            // 的成人源永远试不到，等于没加回来。
+            for alt in fallbackSources(excludingCurrent: source.id).filter({
+                adultSourceIDs.contains($0.id)
+            }).prefix(3) {
                 if let hit = await withTimeout(6, {
                     try await search(keyword: key, page: 1, source: alt)
                 }), !hit.isEmpty {
