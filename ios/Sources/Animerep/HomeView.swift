@@ -80,7 +80,7 @@ struct HomeView: View {
             NavigationStack {
                 ZStack(alignment: .top) {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
+                        LazyVStack(alignment: .leading, spacing: 16) {
                             // 滚动位置探针：大标题滚出屏幕后顶栏出现。
                             GeometryReader { proxy in
                                 Color.clear.preference(
@@ -88,7 +88,7 @@ struct HomeView: View {
                                     value: proxy.frame(in: .named("homeScroll")).minY)
                             }
                             .frame(height: 0)
-                            Text("limi")
+                            Text("deadman")
                                 .font(.animerepDisplay(size: AnimerepTokens.size39, weight: .bold))
                                 .foregroundColor(AnimerepTokens.ink)
                                 .padding(.horizontal)
@@ -173,7 +173,8 @@ struct HomeView: View {
                     }
                     .coordinateSpace(name: "homeScroll")
                     .onPreferenceChange(ScrollOffsetKey.self) { minY in
-                        showStickyTopBar = minY < -90
+                        let show = minY < -90
+                        if show != showStickyTopBar { showStickyTopBar = show }
                     }
                     .background(AnimerepTokens.paper)
                     .toolbar(.hidden, for: .navigationBar)
@@ -193,11 +194,14 @@ struct HomeView: View {
                     }
                     .onAppear {
                         isHomeVisible = true
+                        if carousel.players.first?.currentItem == nil, !carousel.currentURLs.isEmpty {
+                            carousel.load(urls: carousel.currentURLs)
+                        }
                         carousel.play(index: carouselSelection)
                     }
                     .onDisappear {
                         isHomeVisible = false
-                        carousel.pauseAll()
+                        carousel.releaseAll()
                     }
                     .onChange(of: carouselSelection) { newValue in
                         carousel.play(index: newValue)
@@ -241,7 +245,7 @@ struct HomeView: View {
             AnimerepTokens.paper
                 .frame(height: topInset)
             HStack {
-                Text("limi")
+                Text("deadman")
                     .font(.animerepDisplay(size: AnimerepTokens.size20, weight: .bold))
                     .foregroundColor(AnimerepTokens.ink)
                 Spacer()
@@ -506,16 +510,19 @@ struct HomeView: View {
             }
             var sections: [RecommendedSection] = []
             for await section in group {
-                if let section { sections.append(section) }
+                if let section {
+                    sections.append(section)
+                    // 哪个分区先回来先显示，不等 8 个全回来拖住整页。
+                    let snapshot = sections.sorted {
+                        ($0.videos.compactMap(\.hits).max() ?? 0)
+                            > ($1.videos.compactMap(\.hits).max() ?? 0)
+                    }
+                    await MainActor.run { self.recommendedSections = snapshot }
+                }
             }
             return sections
         }
-        // TaskGroup 完成顺序不定；分区按头条观看量从高到低排，观看量
-        // 最高的分区在最前面（没 hits 的按 0 算，排后面）。
-        recommendedSections = loaded.sorted {
-            ($0.videos.compactMap(\.hits).max() ?? 0)
-                > ($1.videos.compactMap(\.hits).max() ?? 0)
-        }
+        _ = loaded
         if recommendedSections.isEmpty {
         }
         isLoading = false

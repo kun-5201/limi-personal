@@ -32,7 +32,7 @@ final class APIClient: ObservableObject {
 
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 60
         return URLSession(configuration: config)
     }()

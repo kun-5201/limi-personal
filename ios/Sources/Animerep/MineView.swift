@@ -112,7 +112,7 @@ struct MineView: View {
                     HStack {
                         Text("关于")
                         Spacer()
-                        Text("limi")
+                        Text("deadman")
                             .foregroundColor(.secondary)
                     }
                 }
@@ -175,7 +175,7 @@ struct MineView: View {
     private var appVersionText: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-        return "limi \(version)（build \(build)）"
+        return "deadman \(version)（build \(build)）"
     }
 
     private func avatarView(urlString: String?) -> some View {

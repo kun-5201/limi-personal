@@ -423,7 +423,11 @@ final class PlayerSession: ObservableObject {
     /// 梯子模式才刷新画质选项（其他模式不用，后台跑、不挡播放）。
     private func triggerQualityRefresh() {
         guard isQualityLadderMode else { return }
-        Task { await refreshDirectQualityOptions() }
+        // 起播先让正片占带宽，8 秒后再后台探画质，不抢起播。
+        Task {
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            await refreshDirectQualityOptions()
+        }
     }
 
     /// 切换画质：先取当前进度，再换源，进度保留。

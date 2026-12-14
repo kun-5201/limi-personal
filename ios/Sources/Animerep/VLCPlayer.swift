@@ -44,7 +44,7 @@ final class PlaybackProgress: ObservableObject {
 }
 
 final class VLCPlayer: NSObject, ObservableObject {
-    private let mediaPlayer = VLCMediaPlayer()
+    private let mediaPlayer = VLCMediaPlayer(options: ["--avcodec-hw=videotoolbox", "--network-caching=3000", "--live-caching=3000", "--http-reconnect"])
 
     @Published private(set) var isPlaying = false
     /// 播放进度（独立对象，见 PlaybackProgress）：只有进度条/时间文字订阅。
@@ -52,7 +52,7 @@ final class VLCPlayer: NSObject, ObservableObject {
     let progress = PlaybackProgress()
     var currentTime: Double { progress.currentTime }
     var duration: Double { progress.duration }
-    @Published private(set) var isBuffering = false
+    private(set) var isBuffering = false // 无 UI 读取，不发布免全页重算
     /// 最近一次加载失败的错误信息（nil = 无错误）。PlayerView 监听它来显示报错与换清晰度。
     @Published private(set) var errorMessage: String?
 
@@ -83,7 +83,7 @@ final class VLCPlayer: NSObject, ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         // 0.25 秒节拍：进度 + 时长（VLCKit 没有 AVPlayer 那种周期观察器，自己轮询）。
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.pollTime()
         }
         pollTimer = timer
@@ -121,7 +121,11 @@ final class VLCPlayer: NSObject, ObservableObject {
         hasPlayedCurrentMedia = false
         lastLoadDate = Date()
         pendingSeek = startTime > 0 ? startTime : nil
-        mediaPlayer.media = VLCMedia(url: url)
+        let media = VLCMedia(url: url)
+        media.addOption(":network-caching=3000")
+        media.addOption(":live-caching=3000")
+        media.addOption(":http-reconnect")
+        mediaPlayer.media = media
         mediaPlayer.play()
         mediaPlayer.rate = Float(playbackSpeed)
         // 缓冲超时：15 秒还没进过一次播放、还在缓冲，就报加载失败。
@@ -349,9 +353,9 @@ extension VLCPlayer: VLCMediaPlayerDelegate {
                 return
             }
             hasPlayedCurrentMedia = true
-            isPlaying = true
+            if !isPlaying { isPlaying = true }
             isBuffering = false
-            errorMessage = nil
+            if errorMessage != nil { errorMessage = nil }
             // 注意：局部常量不能叫 seek，会遮住同名方法 seek(to:)。
             if let pending = pendingSeek {
                 pendingSeek = nil
@@ -359,14 +363,14 @@ extension VLCPlayer: VLCMediaPlayerDelegate {
             }
             mediaPlayer.rate = Float(playbackSpeed)
         case .paused:
-            isPlaying = false
+            if isPlaying { isPlaying = false }
             isBuffering = false
         case .buffering:
             isBuffering = true
         case .opening, .esAdded:
             isBuffering = true
         case .stopped:
-            isPlaying = false
+            if isPlaying { isPlaying = false }
             isBuffering = false
             // 从没进过播放就停了（拉不到流的典型表现）：对外报失败，
             // 否则上层以为只是停了，换线/报错都触发不了。
@@ -377,11 +381,11 @@ extension VLCPlayer: VLCMediaPlayerDelegate {
                 errorMessage = "视频加载失败"
             }
         case .ended:
-            isPlaying = false
+            if isPlaying { isPlaying = false }
             isBuffering = false
             onEnded?()
         case .error:
-            isPlaying = false
+            if isPlaying { isPlaying = false }
             isBuffering = false
             if errorMessage == nil {
                 errorMessage = "视频加载失败"

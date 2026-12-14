@@ -28,6 +28,8 @@ final class CarouselPlayerManager: ObservableObject {
         var newLoopers: [AVPlayerLooper] = []
         for url in urls {
             let item = AVPlayerItem(url: url)
+            item.preferredForwardBufferDuration = 2
+            item.preferredPeakBitRate = 2_500_000
             let player = AVQueuePlayer(playerItem: item)
             player.isMuted = true
             player.actionAtItemEnd = .none
@@ -57,6 +59,11 @@ final class CarouselPlayerManager: ObservableObject {
     func pauseAll() {
         players.forEach { $0.pause() }
     }
+    /// 离开首页释放解码器与缓冲，回首页由 play 重建当前项。
+    func releaseAll() {
+        players.forEach { $0.pause(); $0.replaceCurrentItem(with: nil) }
+        loopers = []
+    }
 
     func currentTime(index: Int) -> Double {
         guard players.indices.contains(index) else { return 0 }
@@ -77,7 +84,7 @@ struct CarouselVideoLayer: UIViewRepresentable {
         PlayerLayerView(player: player)
     }
 
-    func updateUIView(_ uiView: PlayerLayerView, context: Context) {}
+    func updateUIView(_ uiView: PlayerLayerView, context: Context) { uiView.bind(player) }
 }
 
 final class PlayerLayerView: UIView {
@@ -95,6 +102,9 @@ final class PlayerLayerView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func bind(_ player: AVPlayer) {
+        if playerLayer.player !== player { playerLayer.player = player }
+    }
     override func layoutSubviews() {
         super.layoutSubviews()
         playerLayer.frame = bounds

@@ -12,8 +12,9 @@ import UIKit
 /// 图片源、占位样式都不动：先文字、封面后渲染的规则不变。
 actor ImageCache {
     static let shared = ImageCache()
-
-    private let memoryCache = NSCache<NSString, UIImage>()
+    // NSCache 线程安全：同步命中走这里，滑动复用不再闪占位。
+    nonisolated static let syncCache = NSCache<NSString, UIImage>()
+    private var memoryCache: NSCache<NSString, UIImage> { Self.syncCache }
     private let session: URLSession
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
 
@@ -94,10 +95,15 @@ struct CachedImage<Placeholder: View>: View {
     @ViewBuilder let placeholder: () -> Placeholder
 
     @State private var uiImage: UIImage?
+    private var syncImage: UIImage? {
+        guard let urlString else { return nil }
+        let bucket = max(120, Int(ceil(targetWidth / 120)) * 120)
+        return ImageCache.syncCache.object(forKey: "\(urlString)|w\(bucket)" as NSString)
+    }
 
     var body: some View {
         Group {
-            if let uiImage {
+            if let uiImage = uiImage ?? syncImage {
                 Image(uiImage: uiImage)
                     .resizable()
                     .scaledToFill()
@@ -106,7 +112,7 @@ struct CachedImage<Placeholder: View>: View {
             }
         }
         .task(id: urlString) {
-            uiImage = nil
+            if syncImage == nil { uiImage = nil }
             guard let urlString, let url = URL(string: urlString) else { return }
             let image = await ImageCache.shared.image(for: url, targetWidth: targetWidth)
             if !Task.isCancelled {
