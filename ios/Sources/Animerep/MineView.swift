@@ -109,6 +109,9 @@ struct MineView: View {
                 }
 
                 Section {
+                    NavigationLink("日志") { AppLogView() }
+                }
+                Section {
                     HStack {
                         Text("关于")
                         Spacer()

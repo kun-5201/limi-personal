@@ -47,6 +47,7 @@ struct AnimerepApp: App {
             }
             .toolbarBackground(.ultraThinMaterial, for: .tabBar)
             .task {
+                AppLog.log("启动 deadman \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")")
                 // 启动时校验已存 token；过期则清除，保持未登录状态。
                 await api.validateTokenIfNeeded()
             }
