@@ -19,8 +19,8 @@ actor ImageCache {
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
 
     private init() {
-        memoryCache.totalCostLimit = 120 * 1024 * 1024
-        memoryCache.countLimit = 300
+        Self.syncCache.totalCostLimit = 120 * 1024 * 1024
+        Self.syncCache.countLimit = 300
         let config = URLSessionConfiguration.default
         config.urlCache = URLCache(
             memoryCapacity: 100 * 1024 * 1024,
