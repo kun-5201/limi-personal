@@ -564,7 +564,7 @@ struct HomeView: View {
             total = data.total
         } catch {
         }
-        isLoading = false
+        isLoadingMore = false
     }
 
     /// 首页电影 / 电视剧列表：默认路走分类接口（按服务端分类字段过滤），

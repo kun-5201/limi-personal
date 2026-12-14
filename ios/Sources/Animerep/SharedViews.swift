@@ -48,7 +48,7 @@ struct VideoCard: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
-                            .glassPill()
+                            .background(Color.black.opacity(0.55), in: Capsule())
                             .padding(6)
                     }
                 }
