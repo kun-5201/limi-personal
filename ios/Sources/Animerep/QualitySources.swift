@@ -26,6 +26,11 @@ import ImageIO
 /// 自建真 4K 进 4K 梯队（见 DduoSource，签名已攻克、不用 WASM）；
 /// 内置 CMS 从 5 条加到 11 条（见 LibreTVSource.builtInSources）。
 ///
+/// v1.0.28：好好看 hhkan2 超清2 进 1080P 梯队（其他 CMS 之后、
+/// 937 之前，韩剧兜底；实测 1920×1080 H.264 约 1.9–2.8Mbps，
+/// 标 4K 虚标不冒充；同站“4K”线网页端仅供 APP、提不出来不接，
+/// 见 HhkanSource）。
+///
 /// 动漫走动漫共和国那路不变（这里只管电影电视剧）。
 /// 源名/源地址只在内部流转（换线、历史续播路由用），界面上不显示。
 
@@ -965,6 +970,7 @@ enum QualityLadder {
     static let dduoID = "dduo-zj4k"
     static let lxyy789ID = "lxyy-789"
     static let cmsDirectID = "cms-direct"
+    static let hhkanID = "hhkan-1080"
     static let parse937ID = "parse-937"
     static let qilinID = "qilin"
 
@@ -1039,6 +1045,18 @@ enum QualityLadder {
             }
         }
 
+        // 4b. 好好看超清2（实测 1920×1080 H.264、约 1.9–2.8Mbps，
+        // 标 4K 是虚标，只放 1080P 档；见 HhkanSource）。排在其他
+        // CMS 之后、解析兜底之前：韩剧在 CMS/洛雪/ZJ4K 都拿不到
+        // 1080P 时的兜底。解析失败回 nil，继续往下走。
+        if !excluding.contains(hhkanID) {
+            if let url = await HhkanSource.resolve1080(
+                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+            {
+                return JuziResolved(url: url, source: hhkanID, sourceCN: "1080P", is4K: false)
+            }
+        }
+
         // 5. 937 解析：平台原地址 → CMS 直链（约 1080P）。
         // 平台地址不足时先补取一次（洛雪搜索 + 详情）。
         if !excluding.contains(parse937ID) {
@@ -1106,6 +1124,14 @@ enum QualityLadder {
                     return JuziResolved(url: url, source: lxyy789ID, sourceCN: "1080P", is4K: false)
                 }
             }
+            if !excluding.contains(hhkanID) {
+                group.addTask {
+                    guard let url = await HhkanSource.resolve1080(
+                        title: title, year: year, partIndex: partIndex)
+                    else { return nil }
+                    return JuziResolved(url: url, source: hhkanID, sourceCN: "1080P", is4K: false)
+                }
+            }
             group.addTask {
                 for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).prefix(4) {
                     let rung = cmsOtherID(source.id)
@@ -1131,9 +1157,11 @@ enum QualityLadder {
                 url: directEpisodes[partIndex].url,
                 source: cmsDirectID, sourceCN: "1080P", is4K: false))
         }
-        // 按梯子顺序排：4K（洛雪→ZJ4K）→ 789 → 直链 → 其他源 → 937 → 麒麟。
+        // 按梯子顺序排：4K（洛雪→ZJ4K）→ 789 → 直链 → 其他源 →
+        // 好好看超清2 → 937 → 麒麟。
         let rank: [String: Int] = [
-            lxyyID: 0, dduoID: 1, lxyy789ID: 2, cmsDirectID: 3, parse937ID: 5, qilinID: 6,
+            lxyyID: 0, dduoID: 1, lxyy789ID: 2, cmsDirectID: 3,
+            hhkanID: 5, parse937ID: 6, qilinID: 7,
         ]
         func rankOf(_ item: JuziResolved) -> Int {
             if let r = rank[item.source] { return r }
