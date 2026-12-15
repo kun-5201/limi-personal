@@ -45,7 +45,7 @@ struct HomeView: View {
     @State private var batchTimer = Timer.publish(every: 300, on: .main, in: .common).autoconnect()
     @State private var showAllVideos = false
     @State private var allVideosChannel: Channel?
-    // 目录新增入口（影视源个人版）：Netflix / 电影 / 电视剧。走影视源接口，
+    // 目录新增入口（影视源个人版）：Netflix / 电影 / 电视剧 / 韩剧。走影视源接口，
     // 不动原有动漫列表逻辑与推荐分区。点按后在首页直接切到该分类的列表
     //（和点动漫目录一样），不跳新页。
     @State private var libreTVCategorySelected: LibreTVCategory?
@@ -318,7 +318,7 @@ struct HomeView: View {
         .padding(.horizontal)
     }
 
-    /// 首页只留 5 个目录，按这个顺序：推荐、动漫、Netflix、电影、电视剧。
+    /// 首页只留 6 个目录，按这个顺序：推荐、动漫、Netflix、电影、电视剧、韩剧。
     /// 原来的全部、日漫、国漫、剧场、美漫、特摄、动态漫、少儿、猜你想看
     /// 这些频道入口全删了；推荐分区本身保留（里面有国漫内容，是对的）。
     private var channelChips: some View {
@@ -341,8 +341,8 @@ struct HomeView: View {
                 .buttonStyle(.plain)
                 // “动漫”：全部动漫的列表（不过滤频道），和推荐同一套网格。
                 animeChip
-                // Netflix、电影、电视剧：点按在首页直接切到该分类的列表，不跳新页。
-                ForEach([LibreTVCategory.netflix, .movie, .tv]) { category in
+                // Netflix、电影、电视剧、韩剧：点按在首页直接切到该分类的列表，不跳新页。
+                ForEach([LibreTVCategory.netflix, .movie, .tv, .korean]) { category in
                     libreTVChip(category: category)
                 }
             }
@@ -587,7 +587,9 @@ struct HomeView: View {
             let provider = LibreTVProvider(
                 rawValue: UserDefaults.standard.string(forKey: "limi.libretv.provider") ?? "cms") ?? .cms
             let list: [LibreTVVideo]
-            if provider == .juzi {
+            // 韩剧只走 CMS 路：默认路（Juzi）分类字段只有电影/电视剧，
+            // 没有韩剧可过滤，硬走会把全部电视剧冒充韩剧。
+            if provider == .juzi, category != .korean {
                 // Netflix 不是分类接口里的分类：按关键词“Netflix”搜，
                 // 电影和电视剧都在里面（JuziSource.netflixVideos，
                 // 返回（本页条目，有没有下一页）；libreTVServerPage

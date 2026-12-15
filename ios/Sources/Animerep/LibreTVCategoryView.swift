@@ -126,7 +126,9 @@ struct LibreTVCategoryView: View {
         errorMessage = nil
         do {
             let list: [LibreTVVideo]
-            if provider == .juzi {
+            // 韩剧只走 CMS 路：默认路（Juzi）分类字段只有电影/电视剧，
+            // 没有韩剧可过滤，硬走会把全部电视剧冒充韩剧。
+            if provider == .juzi, category != .korean {
                 // 默认路没有分类树：分类接口回全部片子的分页，
                 // 按服务端给的分类字段本地过滤出电影 / 电视剧。
                 let (found, next) = try await JuziSource.categoryVideos(
