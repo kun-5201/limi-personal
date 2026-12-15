@@ -1,15 +1,12 @@
 import CryptoKit
 import Foundation
 
-/// 好好看 hhkan2 超清2 线（v1.0.28）：韩剧 1080P 兜底。
+/// 好好看 hhkan2 超清2 线（v1.0.28）：韩剧兜底，用户定放 4K 档。
 ///
-/// 实测（2026-12-16，本机直连）：站方两条标“秒播/4K”的线都是虚标——
-/// 超清2（线路组 41）三部韩剧第 1 集全是 1920×1080 H.264
-///（《梦响年代》约 2.81Mbps、《请回答1988》约 2.62Mbps、
-/// 《鱿鱼游戏第一季》约 1.90Mbps，总码率含音频），不是 4K、也不是
-/// H.265；另一条“4K”线（线路组 35）网页端 src 为空、弹
-/// “当前线路仅供APP端观看”，网页 API 里也没有取播放地址的接口，
-/// 提不出来，不接。所以这里只接超清2、只放 1080P 档，绝不冒充 4K。
+/// 画质按用户要求未实测分档：不管实测如何都放 4K 档（洛雪、
+/// ZJ4K 之后），这是用户定的。同站另一条“4K”线（线路组 35）
+/// 网页端 src 为空、弹“当前线路仅供APP端观看”，网页 API 里
+/// 也没有取播放地址的接口，提不出来，不接；只接超清2。
 ///
 /// 链路（全是网页 HTML，没有签名接口）：
 ///   搜索：GET / 取隐藏字段 t → GET /search?k={片名}&t={t}
@@ -59,9 +56,9 @@ enum HhkanSource {
         let year: String?
     }
 
-    /// 1080P 解析入口：搜索 → 详情取超清2 选集 → 播放页取 m3u8。
+    /// 解析入口：搜索 → 详情取超清2 选集 → 播放页取 m3u8。
     /// 30 秒封顶；超时/无结果/解析失败都回 nil（梯子继续往下走）。
-    static func resolve1080(
+    static func resolve4K(
         title: String, year: String?, partIndex: Int, allowCam: Bool = false
     ) async -> String? {
         await withTimeout(30) {
@@ -149,13 +146,10 @@ enum HhkanSource {
     }
 
     /// GET /play/{id}-41-{集id}.html → playSource.src 的 m3u8 直链。
-    /// 只认 /1920/（或更高 /3840/）路径：低于 1080P 的不冒充 1080P
-    /// 档，宁可回落下一 rung（v1.0.23 起影视只留 4K 和 1080P）。
     private static func playURL(vodId: String, episodeID: String) async throws -> String {
         let html = try await getHTML("/play/\(vodId)-\(sourceGroup)-\(episodeID).html")
         guard let src = firstMatch(
-            pattern: #"src:\s*"(https?://[^"]+\.m3u8[^"]*)""#, in: html),
-            src.contains("/1920/") || src.contains("/3840/")
+            pattern: #"src:\s*"(https?://[^"]+\.m3u8[^"]*)""#, in: html)
         else { throw QualityError.notFound }
         return src
     }
