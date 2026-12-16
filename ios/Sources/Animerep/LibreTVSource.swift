@@ -331,17 +331,20 @@ enum LibreTVSource {
         }
     }
 
-    /// 从分类树里算电影 / 电视剧 / 韩剧的 type_id：
+    /// 从分类树里算电影 / 电视剧 / 韩剧 / 综艺的 type_id：
     /// 电影 = 名字含“电影”的节点及其子节点；
     /// 电视剧 = 名字含“电视剧”或“连续剧”的节点及其子节点
     /// （魔都把电视剧叫“连续剧”，不含“电视剧”三字，旧代码
     /// 只认“电视剧”会漏掉整棵树，电视剧列表只能走兜底）；
     /// 韩剧 = 名字含“韩剧”或“韩国剧”的节点及其子节点
     /// （巨量、金鹰叫“韩剧”，魔都、电影天堂、ikun 叫“韩国剧”，
-    /// “韩国剧”不含“韩剧”子串，两个名字都要判）。
+    /// “韩国剧”不含“韩剧”子串，两个名字都要判）；
+    /// 综艺 = 名字含“综艺”的节点及其子节点（魔都根节点“综艺”
+    /// t=9 本身只有 1 条，真正的量在大陆/港台/日韩/欧美综艺
+    /// 子节点里，必须整棵闭包一起拉、去重，不能只拉根节点）。
     static func resolveCategoryIDs(
         from categories: [LibreTVSourceCategory]
-    ) -> (movie: [String], tv: [String], korean: [String]) {
+    ) -> (movie: [String], tv: [String], korean: [String], variety: [String]) {
         func closure(of roots: [LibreTVSourceCategory]) -> [String] {
             var ids = Set(roots.map(\.typeId))
             var changed = true
@@ -358,16 +361,18 @@ enum LibreTVSource {
         }
         return (closure(of: rootCategories(for: .movie, from: categories)),
                 closure(of: rootCategories(for: .tv, from: categories)),
-                closure(of: rootCategories(for: .korean, from: categories)))
+                closure(of: rootCategories(for: .korean, from: categories)),
+                closure(of: rootCategories(for: .variety, from: categories)))
     }
 
-    /// 电影 / 电视剧 / 韩剧的根节点：
+    /// 电影 / 电视剧 / 韩剧 / 综艺的根节点：
     /// 电影 = 名字含“电影”；电视剧 = 含“电视剧”或“连续剧”，
     /// 再加顶级节点里名字带“剧”的（比如魔都的“AI漫剧”，
     /// 它不在“连续剧”下面，但首页电视剧列表里本来就有它，
     /// 用户截图里也有，不能修没了）；
     /// 韩剧 = 含“韩剧”或“韩国剧”（在连续剧下面，不是顶级节点，
-    /// 按名字认，不看 parentId）。
+    /// 按名字认，不看 parentId）；综艺 = 含“综艺”（根节点与
+    /// 大陆/港台/日韩/欧美综艺子节点都认，闭包去重）。
     static func rootCategories(
         for category: LibreTVCategory, from categories: [LibreTVSourceCategory]
     ) -> [LibreTVSourceCategory] {
@@ -383,6 +388,8 @@ enum LibreTVSource {
             return categories.filter {
                 $0.typeName.contains("韩剧") || $0.typeName.contains("韩国剧")
             }
+        case .variety:
+            return categories.filter { $0.typeName.contains("综艺") }
         case .netflix:
             return []
         }
@@ -417,19 +424,24 @@ enum LibreTVSource {
         return parseSearchList(json, source: source)
     }
 
-    /// 按 type_name 把列表分成电影 / 电视剧 / 韩剧（源没给分类接口
+    /// 按 type_name 把列表分成电影 / 电视剧 / 韩剧 / 综艺（源没给分类接口
     /// 或分类树里没有该分类时的兜底）：
     /// 电影 = type_name 含“电影”；电视剧 = type_name 含“剧”（且不是电影）；
     /// 韩剧 = type_name 含“韩剧”或“韩国剧”（同时也算电视剧，两边都有，
-    /// 电视剧列表照旧混着韩剧）。
+    /// 电视剧列表照旧混着韩剧）；综艺 = type_name 含“综艺”。
     static func splitByTypeName(
         _ items: [LibreTVVideo]
-    ) -> (movie: [LibreTVVideo], tv: [LibreTVVideo], korean: [LibreTVVideo]) {
+    ) -> (movie: [LibreTVVideo], tv: [LibreTVVideo], korean: [LibreTVVideo],
+          variety: [LibreTVVideo]) {
         var movie: [LibreTVVideo] = []
         var tv: [LibreTVVideo] = []
         var korean: [LibreTVVideo] = []
+        var variety: [LibreTVVideo] = []
         for item in items {
             let typeName = item.typeName ?? ""
+            if typeName.contains("综艺") {
+                variety.append(item)
+            }
             if typeName.contains("电影") {
                 movie.append(item)
             } else if typeName.contains("剧") {
@@ -439,7 +451,7 @@ enum LibreTVSource {
                 }
             }
         }
-        return (movie, tv, korean)
+        return (movie, tv, korean, variety)
     }
 
     /// 某分类的列表（首页目录与影视目录共用）：
@@ -458,6 +470,7 @@ enum LibreTVSource {
             case .movie: wanted = ids.movie
             case .tv: wanted = ids.tv
             case .korean: wanted = ids.korean
+            case .variety: wanted = ids.variety
             case .netflix: wanted = []
             }
             if !wanted.isEmpty {
@@ -470,6 +483,7 @@ enum LibreTVSource {
         case .movie: return split.movie
         case .tv: return split.tv
         case .korean: return split.korean
+        case .variety: return split.variety
         case .netflix: return []
         }
     }
@@ -722,16 +736,18 @@ struct LibreTVSourceCategory {
     let parentId: String?
 }
 
-/// 首页目录里的新增入口：电影 / 电视剧 / 韩剧 / Netflix。
+/// 首页目录里的新增入口：电影 / 电视剧 / 韩剧 / 综艺 / Netflix。
 /// Netflix 不是分类接口里的分类（电影=20、电视剧=21），它是按关键词
 /// “Netflix”搜出来的片子，电影和电视剧都在里面；韩剧是分类树里
 /// 连续剧下面的子分类（源之间叫法不同：“韩剧”或“韩国剧”），
-/// 单独给一个目录只看韩剧，电视剧列表照旧混着韩剧不动。
+/// 单独给一个目录只看韩剧，电视剧列表照旧混着韩剧不动；
+/// 综艺同理单独一个目录（分类树根节点“综艺”含子节点）。
 /// 原有动漫频道（日漫、国漫等）不在这里，全保留在首页。
 enum LibreTVCategory: String, Hashable, CaseIterable, Identifiable {
     case movie
     case tv
     case korean
+    case variety
     case netflix
 
     var id: String { rawValue }
@@ -741,6 +757,7 @@ enum LibreTVCategory: String, Hashable, CaseIterable, Identifiable {
         case .movie: return "电影"
         case .tv: return "电视剧"
         case .korean: return "韩剧"
+        case .variety: return "综艺"
         case .netflix: return "Netflix"
         }
     }

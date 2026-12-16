@@ -165,6 +165,9 @@ final class PlayerSession: ObservableObject {
     var onDirectLineChanged: ((JuziResolved) -> Void)?
     /// load 世代：看门狗只认最新一次 load，旧的超时不触发换线。
     private var loadGeneration = 0
+    /// 换线进行中：VLC 报错与看门狗可能同时触发换线，
+    /// 不挡住的话第二次会把刚换上的新线路误记失败、直接跳过。
+    private var retryInProgress = false
 
     // MARK: - 画质选择（v1.0.23，CMS 画质梯子模式）
 
@@ -367,6 +370,7 @@ final class PlayerSession: ObservableObject {
                     selectedQuality = item
                     juziCurrentSource = directSource
                     loadGeneration += 1
+                    AppLog.log("[player] load part=\(part) source=\(directSource ?? "-") host=\(ladderHost(directURL))")
                     player.load(urlString: directURL, startTime: resumeFrom)
                     isResolving = false
                     // 直连都启动看门狗：CMS 路 directSource 是 nil，
@@ -436,10 +440,18 @@ final class PlayerSession: ObservableObject {
     /// 梯子模式才刷新画质选项（其他模式不用，后台跑、不挡播放）。
     private func triggerQualityRefresh() {
         guard isQualityLadderMode else { return }
-        // 起播先让正片占带宽，8 秒后再后台探画质，不抢起播。
-        Task {
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            await refreshDirectQualityOptions()
+        // 正片真播起来（进度 >3 秒）后再后台探画质，不抢起播带宽；
+        // 一直播不起来就不探（看门狗换线优先），最多等 40 秒。
+        let part = currentPart
+        Task { [weak self] in
+            for _ in 0..<20 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, !self.isStopped, self.currentPart == part else { return }
+                if self.player.currentTime > 3 {
+                    await self.refreshDirectQualityOptions()
+                    return
+                }
+            }
         }
     }
 
@@ -490,6 +502,7 @@ final class PlayerSession: ObservableObject {
     private func handlePlaybackError() {
         // 已离开详情页：不再自动换线/降清晰度把播放拉起来。
         guard !isStopped else { return }
+        AppLog.log("[player] playback error source=\(juziCurrentSource ?? "-") part=\(currentPart) t=\(String(format: "%.1f", player.currentTime))")
         // 直连模式：有解析器就换线，没解析器（CMS 路）也进
         // retryDirectLine，由它直接报“没有可播的线路”，不静默。
         if isDirectMode {
@@ -512,10 +525,14 @@ final class PlayerSession: ObservableObject {
     /// 切集竞态：解析是异步的，回来时先复核集数和 loadGeneration，
     /// 切集了就丢弃旧集的结果，不盖掉新集、不报错到新集上。
     /// 没有可换的线路（CMS 路，或失败线路名未知）：直接报错，不静默 return。
+    @MainActor
     private func retryDirectLine() async {
-        guard isDirectMode, !isStopped else { return }
+        guard isDirectMode, !isStopped, !retryInProgress else { return }
+        retryInProgress = true
+        defer { retryInProgress = false }
         let part = currentPart
         let generation = loadGeneration
+        AppLog.log("[player] retry line failed=\(juziCurrentSource ?? "-") part=\(part) gen=\(generation)")
         if let resolver = juziEpisodeResolver, let failed = juziCurrentSource,
            !juziFailedSources.contains(failed) {
             juziFailedSources.insert(failed)
@@ -559,25 +576,52 @@ final class PlayerSession: ObservableObject {
         startDirectWatchdog(generation: loadGeneration, part: currentPart)
     }
 
-    /// 直连看门狗：load 后 10 秒还没进播放、进度一直是 0，
-    /// 就当这条线路播不了，触发一次换线。只认最新一次 load，
-    /// 集数变了或已经在播就不触发。
-    /// 注意：卡缓冲时 isBuffering 一直是 true，所以看门狗不能要求
-    /// !isBuffering——原来那个条件让卡缓冲的死线路永远不触发，永久黑屏。
-    /// 进度用 currentTime 而不用 duration：死线路的 duration 常常也是 0，
-    /// currentTime == 0 才是“根本没播起来”的准确判断；CMS 路也一样。
+    /// 直连看门狗（按真实进度判死，不看 isPlaying 标志）：
+    /// VLC 常报 .playing 但画面/进度不动（黑屏转圈、网速只有几十 KB），
+    /// 旧版要求 !isPlaying 才换线，这种死线永远不触发。
+    /// 现在 load 后每 2 秒查一次：进度推进超过 1 秒算活；
+    /// 12 秒进度还 ≤0.5 秒、或进度停滞满 10 秒且总进度 <3 秒，
+    /// 当这条线路播不了，触发一次换线。用户暂停/退后台不判死。
     private func startDirectWatchdog(generation: Int, part: String) {
-        Task {
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
-            await MainActor.run { [weak self] in
-                guard let self, self.loadGeneration == generation,
-                      self.currentPart == part,
-                      self.isDirectMode,
-                      !self.player.isPlaying,
-                      self.player.currentTime == 0,
-                      self.errorMessage == nil, self.player.errorMessage == nil
-                else { return }
-                Task { await self.retryDirectLine() }
+        Task { [weak self] in
+            var maxTime = 0.0
+            var lastAdvance = Date()
+            var activeSeconds = 0.0
+            for _ in 1...30 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self else { return }
+                let state = await MainActor.run { () -> (alive: Bool, dead: Bool) in
+                    guard self.loadGeneration == generation,
+                          self.currentPart == part,
+                          self.isDirectMode, !self.isStopped,
+                          self.errorMessage == nil, self.player.errorMessage == nil
+                    else { return (true, false) }
+                    if self.player.isPaused
+                        || UIApplication.shared.applicationState != .active {
+                        lastAdvance = Date()
+                        return (false, false)
+                    }
+                    activeSeconds += 2
+                    let now = self.player.currentTime
+                    if now > maxTime + 0.25 {
+                        maxTime = now
+                        lastAdvance = Date()
+                    }
+                    if maxTime > 3 { return (true, false) }
+                    let elapsed = activeSeconds
+                    let stalled = Date().timeIntervalSince(lastAdvance)
+                    if (elapsed >= 12 && maxTime <= 0.5)
+                        || (stalled >= 10 && maxTime < 3 && elapsed >= 12) {
+                        return (false, true)
+                    }
+                    return (false, false)
+                }
+                if state.alive { return }
+                if state.dead {
+                    AppLog.log("[player] watchdog dead part=\(part) source=\(self.juziCurrentSource ?? "-") maxTime=\(String(format: "%.1f", maxTime))")
+                    await self.retryDirectLine()
+                    return
+                }
             }
         }
     }
@@ -696,6 +740,7 @@ final class PlayerSession: ObservableObject {
     /// 声音还在）；世代号 +1 让在途的异步解析/换线回来时丢弃结果，
     /// 不在用户离开后又起播。全屏进出不走这里（同一页面状态），不断播。
     func stop() {
+        AppLog.log("[player] stop part=\(currentPart) source=\(juziCurrentSource ?? "-")")
         isStopped = true
         sessionGeneration += 1
         loadGeneration += 1

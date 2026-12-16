@@ -47,6 +47,8 @@ final class VLCPlayer: NSObject, ObservableObject {
     private let mediaPlayer = VLCMediaPlayer(options: ["--avcodec-hw=videotoolbox", "--network-caching=3000", "--live-caching=3000", "--http-reconnect"])
 
     @Published private(set) var isPlaying = false
+    /// 用户/后台暂停中：看门狗据此不把暂停误判成死线。
+    private(set) var isPaused = false
     /// 播放进度（独立对象，见 PlaybackProgress）：只有进度条/时间文字订阅。
     /// 其余代码读 currentTime / duration 时走下面两个计算属性，接口不变。
     let progress = PlaybackProgress()
@@ -121,6 +123,7 @@ final class VLCPlayer: NSObject, ObservableObject {
 
     func load(url: URL, startTime: Double = 0) {
         isStoppedByUser = false
+        isPaused = false
         errorMessage = nil
         progress.reset()
         hasPlayedCurrentMedia = false
@@ -133,25 +136,30 @@ final class VLCPlayer: NSObject, ObservableObject {
         mediaPlayer.media = media
         mediaPlayer.play()
         mediaPlayer.rate = Float(playbackSpeed)
-        // 缓冲超时：15 秒还没进过一次播放、还在缓冲，就报加载失败。
-        // 只靠状态回调不够——VLC 卡在 .buffering/.opening 时常常不再变
-        // 状态，不设这个定时器就永远等下去，PlayerView 的换线也触发不了。
-        // 换源会改 lastLoadDate，旧的定时器回来一看日期变了就作废。
+        // 起播超时（按进度判，不看状态标志）：15 秒进度还 ≤0.5 秒
+        // 就报加载失败。旧版要求“没进过播放且还在缓冲”，VLC 报了
+        // .playing 但画面/进度不动时永远不报错，黑屏转圈不换线。
+        // 用户暂停/退后台不报。换源会改 lastLoadDate，旧定时器作废。
         let loadDate = lastLoadDate
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 15_000_000_000)
             await MainActor.run { [weak self] in
                 guard let self, self.lastLoadDate == loadDate,
-                      !self.isStoppedByUser,
-                      !self.hasPlayedCurrentMedia, self.errorMessage == nil,
-                      self.isBuffering
+                      !self.isStoppedByUser, !self.isPaused,
+                      UIApplication.shared.applicationState == .active,
+                      self.errorMessage == nil,
+                      self.currentTime <= 0.5
                 else { return }
+                AppLog.log("[vlc] load timeout 15s t=\(String(format: "%.1f", self.currentTime))")
                 self.errorMessage = "视频加载失败"
             }
         }
     }
 
-    func pause() { mediaPlayer.pause() }
+    func pause() {
+        isPaused = true
+        mediaPlayer.pause()
+    }
 
     /// 真正停播并释放媒体（离开详情页时调）。不能只 pause()：
     /// libvlc 的 pause 是切换语义，缓冲/打开中调它停不干净，
@@ -165,10 +173,12 @@ final class VLCPlayer: NSObject, ObservableObject {
         lastLoadDate = Date()
         if isPlaying { isPlaying = false }
         isBuffering = false
+        isPaused = false
         if errorMessage != nil { errorMessage = nil }
     }
 
     func play() {
+        isPaused = false
         mediaPlayer.play()
         mediaPlayer.rate = Float(playbackSpeed)
     }
@@ -179,6 +189,7 @@ final class VLCPlayer: NSObject, ObservableObject {
     private func pauseForBackground() {
         if mediaPlayer.isPlaying || mediaPlayer.state == .buffering
             || mediaPlayer.state == .opening {
+            isPaused = true
             mediaPlayer.pause()
         }
     }
@@ -381,6 +392,7 @@ extension VLCPlayer: VLCMediaPlayerDelegate {
             hasPlayedCurrentMedia = true
             if !isPlaying { isPlaying = true }
             isBuffering = false
+            isPaused = false
             if errorMessage != nil { errorMessage = nil }
             // 注意：局部常量不能叫 seek，会遮住同名方法 seek(to:)。
             if let pending = pendingSeek {
@@ -391,6 +403,7 @@ extension VLCPlayer: VLCMediaPlayerDelegate {
         case .paused:
             if isPlaying { isPlaying = false }
             isBuffering = false
+            isPaused = true
         case .buffering:
             isBuffering = true
         case .opening, .esAdded:

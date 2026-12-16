@@ -206,7 +206,9 @@ enum KankanyaSource {
             (200..<300).contains(result.status)
         else { return nil }
         let js = htmlString(result.data)
-        for raw in regexCaptures(pattern: #"parse\s*:\s*["']([^"']+)["']"#, in: js) {
+        // playerconfig 是 JSON 形态 "parse":"\/kkyplayer\/index.php?vid="，
+        // parse 两边带引号，旧正则 parse\s*: 匹配不到、发现恒失败。
+        for raw in regexCaptures(pattern: #""?parse"?\s*:\s*["']([^"']+)["']"#, in: js) {
             let parse = raw.replacingOccurrences(of: "\\/", with: "/")
             guard parse.contains("index.php") else { continue }
             var path = parse.components(separatedBy: "?").first ?? parse

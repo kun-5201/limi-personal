@@ -30,6 +30,7 @@ final class LxyyGateCoordinator: ObservableObject {
     /// 用户 120 秒没动作也当跳过，回落 1080P，不卡住梯子。
     func requestVerification(key: String) async -> Bool {
         if dismissedKeys.contains(key) { return false }
+        if Task.isCancelled { return false }
         if waiters.isEmpty {
             currentKey = key
             appeared = false
@@ -47,8 +48,16 @@ final class LxyyGateCoordinator: ObservableObject {
                 self.finish(with: false)
             }
         }
-        return await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+        // 竞速预算到期取消梯子时，验证页要跟着收掉，
+        // 不能留 sheet 挂在播放页上、waiter 等满 120 秒。
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        } onCancel: {
+            Task { @MainActor in
+                LxyyGateCoordinator.shared.finish(with: false, rememberDismissal: false)
+            }
         }
     }
 
@@ -61,9 +70,9 @@ final class LxyyGateCoordinator: ObservableObject {
 
     /// 用户滑完了（true）或点了跳过（false）：收 sheet、唤醒梯子。
     /// 跳过时记下这一集，不再重复弹。
-    func finish(with success: Bool) {
+    func finish(with success: Bool, rememberDismissal: Bool = true) {
         guard !waiters.isEmpty else { return }
-        if !success, let key = currentKey {
+        if !success, rememberDismissal, let key = currentKey {
             dismissedKeys.insert(key)
         }
         currentKey = nil

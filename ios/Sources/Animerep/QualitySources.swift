@@ -44,20 +44,56 @@ enum QualityError: Error {
 }
 
 /// 带超时的异步执行：超时或抛错都返回 nil，调用方当“这路不通”继续回落。
+/// 必须真超时：旧版用 withThrowingTaskGroup，超时抛错后 group 作用域
+/// 还要等被 cancel 的子任务真正结束才返回——子任务若不响应取消
+/// （不查 Task.isCancelled 的循环、continuation 等待），超时形同虚设，
+/// 梯子会被一条 rung 卡住不落回。现在用 continuation 竞速，
+/// 先到者胜，超时立刻返回并取消 operation（它若不响应取消，
+/// 只在后台自生自灭，不再挡梯子）。
 func withTimeout<T>(_ seconds: Double, _ operation: @escaping () async throws -> T) async -> T? {
-    do {
-        return try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                throw QualityError.timeout
-            }
-            let result = try await group.next()
-            group.cancelAll()
-            return result
+    final class Box: @unchecked Sendable {
+        let lock = NSLock()
+        var continuation: CheckedContinuation<T?, Never>?
+        var finished = false
+        var operationTask: Task<Void, Never>?
+        var timerTask: Task<Void, Never>?
+        func finish(_ value: T?) {
+            lock.lock()
+            guard !finished else { lock.unlock(); return }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            let op = operationTask
+            let timer = timerTask
+            lock.unlock()
+            op?.cancel()
+            timer?.cancel()
+            cont?.resume(returning: value)
         }
-    } catch {
-        return nil
+    }
+    let box = Box()
+    return await withCheckedContinuation { continuation in
+        box.lock.lock()
+        box.continuation = continuation
+        box.lock.unlock()
+        let op = Task {
+            let value = try? await operation()
+            box.finish(value)
+        }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            box.finish(nil)
+        }
+        box.lock.lock()
+        box.operationTask = op
+        box.timerTask = timer
+        let alreadyFinished = box.finished
+        box.lock.unlock()
+        if alreadyFinished {
+            op.cancel()
+            timer.cancel()
+        }
     }
 }
 
@@ -962,6 +998,200 @@ enum QilinResolver {
     }
 }
 
+// MARK: - 梯子竞速与日志
+
+/// 梯子日志：只记 rung、耗时、结果、直链 host，不记完整直链/token/cookie。
+func ladderLog(_ message: String) {
+    AppLog.log("[ladder] " + message)
+}
+
+func ladderHost(_ url: String) -> String {
+    URLComponents(string: url)?.host ?? "?"
+}
+
+/// 一条 rung 的竞速结果：rank 越小画质越高（梯子顺序）。
+struct RankedCandidate {
+    let rank: Int
+    let candidate: JuziResolved
+}
+
+/// 并行竞速多条 rung，总预算 deadline 秒：
+/// - 预算内拿到候选后，若还在跑的 rung 排名都不比它高，立刻返回，
+///   不等慢 rung；若有更高排名还在跑，等它成功或预算到期，
+///   到期用已拿到的最高候选；
+/// - 预算到期一条都没拿到返回 nil，调用方落回已知直链/下一档；
+/// - 返回时取消其余 rung（不响应取消的只在后台跑，不挡返回）。
+/// 旧版串行逐 rung 等：洛雪20+ZJ25+CO28+极速35+超清30+789/20，
+/// 到已知能播的 CMS 直链前最坏等两分多钟，黑屏转圈就是这么来的。
+func raceCandidates(
+    deadline: Double,
+    jobs: [(rank: Int, name: String, operation: () async -> RankedCandidate?)]
+) async -> JuziResolved? {
+    guard !jobs.isEmpty else { return nil }
+    final class Box: @unchecked Sendable {
+        let lock = NSLock()
+        var continuation: CheckedContinuation<JuziResolved?, Never>?
+        var finished = false
+        var pendingRanks: [Int] = []
+        var best: RankedCandidate?
+        var tasks: [Task<Void, Never>] = []
+        var timerTask: Task<Void, Never>?
+        func finishLocked() -> (CheckedContinuation<JuziResolved?, Never>?, JuziResolved?,
+                                  [Task<Void, Never>], Task<Void, Never>?)? {
+            guard !finished else { return nil }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            return (cont, best?.candidate, tasks, timerTask)
+        }
+        func complete(jobRank: Int, result: RankedCandidate?) {
+            lock.lock()
+            if let idx = pendingRanks.firstIndex(of: jobRank) {
+                pendingRanks.remove(at: idx)
+            }
+            if let result, best == nil || result.rank < best!.rank {
+                best = result
+            }
+            var payload: (CheckedContinuation<JuziResolved?, Never>?, JuziResolved?,
+                          [Task<Void, Never>], Task<Void, Never>?)?
+            if let best {
+                // 还在跑的都不比已拿到的高（或全跑完了）：不等了。
+                if pendingRanks.isEmpty || best.rank <= (pendingRanks.min() ?? Int.max) {
+                    payload = finishLocked()
+                }
+            } else if pendingRanks.isEmpty {
+                payload = finishLocked()
+            }
+            lock.unlock()
+            if let payload {
+                payload.2.forEach { $0.cancel() }
+                payload.3?.cancel()
+                payload.0?.resume(returning: payload.1)
+            }
+        }
+        func expire() {
+            lock.lock()
+            let payload = finishLocked()
+            lock.unlock()
+            if let payload {
+                payload.2.forEach { $0.cancel() }
+                payload.0?.resume(returning: payload.1)
+            }
+        }
+    }
+    let box = Box()
+    box.pendingRanks = jobs.map(\.rank)
+    let started = Date()
+    return await withCheckedContinuation { continuation in
+        box.lock.lock()
+        box.continuation = continuation
+        box.lock.unlock()
+        var tasks: [Task<Void, Never>] = []
+        for job in jobs {
+            tasks.append(Task {
+                let result = await job.operation()
+                let elapsed = String(format: "%.1f", Date().timeIntervalSince(started))
+                if let result {
+                    ladderLog("rung \(job.name) ok \(elapsed)s host=\(ladderHost(result.candidate.url))")
+                } else {
+                    ladderLog("rung \(job.name) nil \(elapsed)s")
+                }
+                box.complete(jobRank: job.rank, result: result)
+            })
+        }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            ladderLog("race deadline \(deadline)s reached")
+            box.expire()
+        }
+        box.lock.lock()
+        box.tasks = tasks
+        box.timerTask = timer
+        let alreadyFinished = box.finished
+        box.lock.unlock()
+        if alreadyFinished {
+            tasks.forEach { $0.cancel() }
+            timer.cancel()
+        }
+    }
+}
+
+/// 并行收集全部 rung（画质面板用），总预算 deadline 秒，
+/// 到期用已收集到的，不等最慢那条。
+func collectCandidates(
+    deadline: Double,
+    jobs: [() async -> JuziResolved?]
+) async -> [JuziResolved] {
+    guard !jobs.isEmpty else { return [] }
+    final class Box: @unchecked Sendable {
+        let lock = NSLock()
+        var continuation: CheckedContinuation<[JuziResolved], Never>?
+        var finished = false
+        var pending = 0
+        var found: [JuziResolved] = []
+        var tasks: [Task<Void, Never>] = []
+        var timerTask: Task<Void, Never>?
+        func finishLocked() -> (CheckedContinuation<[JuziResolved], Never>?,
+                                  [JuziResolved], [Task<Void, Never>],
+                                  Task<Void, Never>?)? {
+            guard !finished else { return nil }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            return (cont, found, tasks, timerTask)
+        }
+        func complete(_ result: JuziResolved?) {
+            lock.lock()
+            pending -= 1
+            if let result { found.append(result) }
+            let payload = pending <= 0 ? finishLocked() : nil
+            lock.unlock()
+            if let payload {
+                payload.2.forEach { $0.cancel() }
+                payload.3?.cancel()
+                payload.0?.resume(returning: payload.1)
+            }
+        }
+        func expire() {
+            lock.lock()
+            let payload = finishLocked()
+            lock.unlock()
+            if let payload {
+                payload.2.forEach { $0.cancel() }
+                payload.0?.resume(returning: payload.1)
+            }
+        }
+    }
+    let box = Box()
+    box.pending = jobs.count
+    return await withCheckedContinuation { continuation in
+        box.lock.lock()
+        box.continuation = continuation
+        box.lock.unlock()
+        var tasks: [Task<Void, Never>] = []
+        for job in jobs {
+            tasks.append(Task {
+                box.complete(await job())
+            })
+        }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            box.expire()
+        }
+        box.lock.lock()
+        box.tasks = tasks
+        box.timerTask = timer
+        let alreadyFinished = box.finished
+        box.lock.unlock()
+        if alreadyFinished {
+            tasks.forEach { $0.cancel() }
+            timer.cancel()
+        }
+    }
+}
+
 // MARK: - 画质梯子
 
 /// 画质梯子（CMS 路点播用）：按画质从高到低，每次返回下一个能解析出的
@@ -982,293 +1212,303 @@ enum QualityLadder {
 
     static func cmsOtherID(_ sourceID: String) -> String { "cms-" + sourceID }
 
+    /// 梯子排名：越小画质越高。竞速时按它决定等不等慢 rung。
+    static func rank(of source: String) -> Int {
+        switch source {
+        case lxyyID: return 0
+        case dduoID: return 1
+        case dduoCO4KID: return 2
+        case hhkanAppID: return 3
+        case hhkanID: return 4
+        case lxyy789ID: return 5
+        case cmsDirectID: return 6
+        case parse937ID: return 8
+        case qilinID: return 9
+        case kankanyaID: return 10
+        default: return source.hasPrefix("cms-") ? 7 : 9
+        }
+    }
+
+    /// 高画质 rung 竞速任务组（洛雪4K/789 同站串行在一个任务里，
+    /// 避免 gate/session 并发打架；其余各 rung 并行）。
+    /// allowSliderPrompt 只在没有已知直链可落回时才开：
+    /// 有直链时撞滑块不弹页挡播放，自动解不过就落回直链。
+    private static func highQualityJobs(
+        title: String, year: String?, partIndex: Int,
+        excluding: Set<String>, allowCam: Bool, allowSliderPrompt: Bool
+    ) -> [(rank: Int, name: String, operation: () async -> RankedCandidate?)] {
+        var jobs: [(rank: Int, name: String, operation: () async -> RankedCandidate?)] = []
+        if !excluding.contains(lxyyID) || !excluding.contains(lxyy789ID) {
+            jobs.append((rank: excluding.contains(lxyyID) ? 5 : 0, name: "lxyy", operation: {
+                if !excluding.contains(lxyyID),
+                   let attempt = await LxyySource.resolve4K(
+                       title: title, year: year, partIndex: partIndex,
+                       allowCam: allowCam, allowSliderPrompt: allowSliderPrompt),
+                   let url = attempt.playbackURL
+                {
+                    return RankedCandidate(
+                        rank: 0,
+                        candidate: JuziResolved(
+                            url: url, source: lxyyID, sourceCN: "4K", is4K: false))
+                }
+                if !excluding.contains(lxyy789ID),
+                   let url = await LxyySource.resolve789(
+                       title: title, year: year, partIndex: partIndex,
+                       allowCam: allowCam, allowSliderPrompt: allowSliderPrompt)
+                {
+                    return RankedCandidate(
+                        rank: 5,
+                        candidate: JuziResolved(
+                            url: url, source: lxyy789ID, sourceCN: "1080P", is4K: false))
+                }
+                return nil
+            }))
+        }
+        if !excluding.contains(dduoID) {
+            jobs.append((rank: 1, name: "zj4k", operation: {
+                guard let url = await DduoSource.resolve4K(
+                    title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+                else { return nil }
+                return RankedCandidate(
+                    rank: 1,
+                    candidate: JuziResolved(
+                        url: url, source: dduoID, sourceCN: "4K", is4K: false))
+            }))
+        }
+        if !excluding.contains(dduoCO4KID) {
+            jobs.append((rank: 2, name: "co4k", operation: {
+                guard let url = await DduoSource.resolveCO4K(
+                    title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+                else { return nil }
+                return RankedCandidate(
+                    rank: 2,
+                    candidate: JuziResolved(
+                        url: url, source: dduoCO4KID, sourceCN: "4K", is4K: false))
+            }))
+        }
+        if !excluding.contains(hhkanAppID) {
+            jobs.append((rank: 3, name: "hhkan-app", operation: {
+                guard let url = await HhkanSource.resolveApp4K(
+                    title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+                else { return nil }
+                return RankedCandidate(
+                    rank: 3,
+                    candidate: JuziResolved(
+                        url: url, source: hhkanAppID, sourceCN: "4K", is4K: false))
+            }))
+        }
+        if !excluding.contains(hhkanID) {
+            jobs.append((rank: 4, name: "hhkan-web", operation: {
+                guard let url = await HhkanSource.resolve4K(
+                    title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+                else { return nil }
+                return RankedCandidate(
+                    rank: 4,
+                    candidate: JuziResolved(
+                        url: url, source: hhkanID, sourceCN: "4K", is4K: false))
+            }))
+        }
+        return jobs
+    }
+
+    /// 下一个候选（竞速版，v1.0.31）：
+    /// - 有已知 CMS 直链时：高画质 rung 并行竞速 7 秒（换线重试 5 秒），
+    ///   预算内拿到最高画质就播它，拿不到立刻播直链——不再串行
+    ///   等每条 rung 的 20–35 秒超时（最坏两分多钟黑屏转圈）。
+    /// - 没有直链（直链已播失败/枪版跳过）时：高画质 + 其他 CMS 源 +
+    ///   看看鸭并行竞速 15 秒；仍没有再补平台地址试 937/麒麟 12 秒。
+    /// 画质顺序不变（洛雪→ZJ4K→CO4K→极速蓝光→超清2→789→直链→
+    /// 其他 CMS→937→麒麟→看看鸭），只是慢 rung 不再挡起播：
+    /// 预算外才解析出的 4K 会出现在画质面板里，可手动切。
     static func nextCMSCandidate(
         title: String, year: String?, partIndex: Int,
         directEpisodes: [LibreTVEpisode], currentSourceID: String?,
         excluding: Set<String>, allowCam: Bool = false
     ) async -> JuziResolved? {
-        var platformURLs: [String] = []
-
-        // 1. 洛雪TV 真 4K（B站 4096×1716、无名4K QQ 3840×1610）。
-        // gate 出滑块时这里弹验证页（用户正等着播）：用户手动滑完
-        // 回来继续 4K；点跳过/超时则这级作罢、往下回落。
-        if !excluding.contains(lxyyID) {
-            if let attempt = await LxyySource.resolve4K(
-                title: title, year: year, partIndex: partIndex, allowCam: allowCam,
-                allowSliderPrompt: true)
-            {
-                platformURLs = attempt.platformURLs
-                if let url = attempt.playbackURL {
-                    return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
-                }
-            }
-        }
-
-        // 1b. 多多 ZJ4K 自建真 4K（HEVC 3840×1610/1616）。
-        // 4K 档内排在洛雪之后：实测《空枪》《南京照相馆》洛雪 B 站
-        // 码率更高（5.68/10.8Mbps，ZJ4K 约 2.9/4–9Mbps）；ZJ4K 是
-        // 洛雪没有这部片、或过不去（撞滑块、502）时的 4K 兜底。
-        // 解码失败/没这部片都回 nil，梯子继续往下走，不黑屏。
-        if !excluding.contains(dduoID) {
-            if let url = await DduoSource.resolve4K(
-                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
-            {
-                return JuziResolved(url: url, source: dduoID, sourceCN: "4K", is4K: false)
-            }
-        }
-
-        // 1c. 多多 CO4K（App 接口）：韩剧覆盖稀、常只有前几集，
-        // 缺集/Not Found 回 nil 自动落回，不黑屏。排在好好看之前：
-        // CO4K 直链文件体积大（实测单集数 GB 级 DASH），更接近
-        // 4K 档定位；画质未实测，不称真 4K。
-        if !excluding.contains(dduoCO4KID) {
-            if let url = await DduoSource.resolveCO4K(
-                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
-            {
-                return JuziResolved(url: url, source: dduoCO4KID, sourceCN: "4K", is4K: false)
-            }
-        }
-
-        // 1d. 好好看极速蓝光 dujia1（App 接口，原网页组35“4K”线）：
-        // 实测与超清2 同一 /1920/ 文件，画质未实测勿称真 4K，
-        // 仍按用户要求放 4K 档。排超清2 网页路之前：App 路播前
-        // 现解签名直链、不用过网页验证；失败再落网页路。
-        if !excluding.contains(hhkanAppID) {
-            if let url = await HhkanSource.resolveApp4K(
-                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
-            {
-                return JuziResolved(url: url, source: hhkanAppID, sourceCN: "4K", is4K: false)
-            }
-        }
-
-        // 1e. 好好看超清2 网页路（用户定放 4K 档、不按画质实测
-        // 分档；见 HhkanSource）。排在洛雪、ZJ4K、CO4K、极速蓝光
-        // 之后做韩剧兜底：它们基本不收韩剧，这条收。
-        if !excluding.contains(hhkanID) {
-            if let url = await HhkanSource.resolve4K(
-                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
-            {
-                return JuziResolved(url: url, source: hhkanID, sourceCN: "4K", is4K: false)
-            }
-        }
-
-        // 2. 789 QQ 1080P（1920×804）。
-        if !excluding.contains(lxyy789ID) {
-            if let url = await LxyySource.resolve789(
-                title: title, year: year, partIndex: partIndex, allowCam: allowCam,
-                allowSliderPrompt: true)
-            {
-                return JuziResolved(url: url, source: lxyy789ID, sourceCN: "1080P", is4K: false)
-            }
-        }
-
-        // 3. 当前详情的 CMS 直链（1920×800 档）。
-        // 枪版不过自动梯子：当前这部片本身就是枪版标题/枪版集名时跳过，
-        // 由 camOnlyCandidate 探查后在画质里标明枪版、让用户自己决定。
-        if !excluding.contains(cmsDirectID), partIndex < directEpisodes.count,
-           allowCam || (!CamFilter.isCam(title)
-               && !CamFilter.isCam(directEpisodes[partIndex].name))
-        {
+        let direct: JuziResolved? = {
+            guard !excluding.contains(cmsDirectID), partIndex < directEpisodes.count,
+                  allowCam || (!CamFilter.isCam(title)
+                      && !CamFilter.isCam(directEpisodes[partIndex].name))
+            else { return nil }
             return JuziResolved(
                 url: directEpisodes[partIndex].url,
                 source: cmsDirectID, sourceCN: "1080P", is4K: false)
+        }()
+        ladderLog("next title=\(title) part=\(partIndex) excluding=\(excluding.sorted().joined(separator: ",")) direct=\(direct != nil)")
+
+        if let direct {
+            let budget: Double = excluding.isEmpty ? 7 : 5
+            let jobs = highQualityJobs(
+                title: title, year: year, partIndex: partIndex,
+                excluding: excluding, allowCam: allowCam, allowSliderPrompt: false)
+            if let winner = await raceCandidates(deadline: budget, jobs: jobs) {
+                ladderLog("winner \(winner.source) host=\(ladderHost(winner.url))")
+                return winner
+            }
+            ladderLog("fallback cms-direct host=\(ladderHost(direct.url))")
+            return direct
         }
 
-        // 4. 其他内置 CMS 源：同标题精确匹配，逐个试（每源最多 2 次请求）。
+        // 没有已知直链：全部 rung 并行竞速，滑块可弹（没得落回）。
+        var jobs = highQualityJobs(
+            title: title, year: year, partIndex: partIndex,
+            excluding: excluding, allowCam: allowCam, allowSliderPrompt: true)
         for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).prefix(4) {
             let rung = cmsOtherID(source.id)
             if excluding.contains(rung) { continue }
-            if let url = await LibreTVSource.resolveEpisodeURL(
-                title: title, year: year, partIndex: partIndex, source: source,
-                allowCam: allowCam)
-            {
-                return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
-            }
+            jobs.append((rank: 7, name: rung, operation: {
+                guard let url = await LibreTVSource.resolveEpisodeURL(
+                    title: title, year: year, partIndex: partIndex, source: source,
+                    allowCam: allowCam)
+                else { return nil }
+                return RankedCandidate(
+                    rank: 7,
+                    candidate: JuziResolved(
+                        url: url, source: rung, sourceCN: "1080P", is4K: false))
+            }))
         }
-
-        // 5. 937 解析：平台原地址 → CMS 直链（约 1080P）。
-        // 平台地址不足时先补取一次（洛雪搜索 + 详情）。
-        if !excluding.contains(parse937ID) {
-            if platformURLs.isEmpty {
-                platformURLs = await LxyySource.platformURLs(
-                    title: title, year: year, partIndex: partIndex, allowCam: allowCam)
-            }
-            if let url = await Parse937Resolver.resolve(platformURLs: platformURLs) {
-                return JuziResolved(url: url, source: parse937ID, sourceCN: "1080P", is4K: false)
-            }
-        }
-
-        // 6. 麒麟解析（默认解析 svip.qlplayer.cyou，须平台原地址，只当兜底）。
-        if !excluding.contains(qilinID) {
-            if platformURLs.isEmpty {
-                platformURLs = await LxyySource.platformURLs(
-                    title: title, year: year, partIndex: partIndex, allowCam: allowCam)
-            }
-            for platformURL in platformURLs {
-                if let url = await QilinResolver.resolve(platformURL: platformURL) {
-                    return JuziResolved(url: url, source: qilinID, sourceCN: "1080P", is4K: false)
-                }
-            }
-        }
-
-        // 7. 看看鸭 rc（普通画质，韩剧最高 1080P）：1080P 档
-        // 最后兜底，前面全灭才试；屏蔽 rh 假源/rf 已停线，
-        // rc 死链回 nil，最终报没有可播线路。
         if !excluding.contains(kankanyaID) {
-            if let url = await KankanyaSource.resolve(
-                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
-            {
-                return JuziResolved(
-                    url: url, source: kankanyaID, sourceCN: "1080P", is4K: false)
-            }
+            jobs.append((rank: 10, name: "kankanya", operation: {
+                guard let url = await KankanyaSource.resolve(
+                    title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+                else { return nil }
+                return RankedCandidate(
+                    rank: 10,
+                    candidate: JuziResolved(
+                        url: url, source: kankanyaID, sourceCN: "1080P", is4K: false))
+            }))
         }
-        return nil
+        if let winner = await raceCandidates(deadline: 15, jobs: jobs) {
+            ladderLog("winner \(winner.source) host=\(ladderHost(winner.url))")
+            return winner
+        }
+
+        // 937 / 麒麟：需要平台原地址，补取一次（8 秒封顶）再竞速。
+        if excluding.contains(parse937ID), excluding.contains(qilinID) {
+            ladderLog("no candidate")
+            return nil
+        }
+        let platformURLs = await withTimeout(8) {
+            await LxyySource.platformURLs(
+                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+        } ?? []
+        guard !platformURLs.isEmpty else {
+            ladderLog("no candidate (no platform urls)")
+            return nil
+        }
+        var parseJobs: [(rank: Int, name: String, operation: () async -> RankedCandidate?)] = []
+        if !excluding.contains(parse937ID) {
+            parseJobs.append((rank: 8, name: "parse937", operation: {
+                guard let url = await Parse937Resolver.resolve(platformURLs: platformURLs)
+                else { return nil }
+                return RankedCandidate(
+                    rank: 8,
+                    candidate: JuziResolved(
+                        url: url, source: parse937ID, sourceCN: "1080P", is4K: false))
+            }))
+        }
+        if !excluding.contains(qilinID) {
+            parseJobs.append((rank: 9, name: "qilin", operation: {
+                for platformURL in platformURLs {
+                    if let url = await QilinResolver.resolve(platformURL: platformURL) {
+                        return RankedCandidate(
+                            rank: 9,
+                            candidate: JuziResolved(
+                                url: url, source: qilinID, sourceCN: "1080P", is4K: false))
+                    }
+                }
+                return nil
+            }))
+        }
+        let winner = await raceCandidates(deadline: 12, jobs: parseJobs)
+        ladderLog(winner.map { "winner \($0.source) host=\(ladderHost($0.url))" } ?? "no candidate")
+        return winner
     }
 
-    /// 画质面板用：并行解析全部 rung，返回每档实际能拿到的候选
-    ///（按梯子顺序排，同画质只留第一个——面板列的是档位，不是源）。
+    /// 画质面板用：并行解析全部 rung（总预算 20 秒，到期用已拿到的），
+    /// 返回每档实际能拿到的候选（按梯子顺序排，同画质只留第一个）。
     /// 枪版不进这里（allowCam=false）；播失败的 rung（excluding 里）
-    /// 也不列。1080P 档一位都没有时才试 937 与麒麟兜底。
+    /// 也不列。1080P 档一位都没有时才试 937/麒麟/看看鸭兜底。
     static func allCandidates(
         title: String, year: String?, partIndex: Int,
         directEpisodes: [LibreTVEpisode], currentSourceID: String?,
         excluding: Set<String>
     ) async -> [JuziResolved] {
-        // 当前详情本身就是枪版：直链 rung 不进面板（走 camOnlyCandidate）。
         let directIsCam = CamFilter.isCam(title)
             || (partIndex < directEpisodes.count
                 && CamFilter.isCam(directEpisodes[partIndex].name))
-        var platformURLs: [String] = []
-        let found = await withTaskGroup(of: JuziResolved?.self) { group in
-            if !excluding.contains(lxyyID) {
-                group.addTask {
-                    guard let attempt = await LxyySource.resolve4K(
-                        title: title, year: year, partIndex: partIndex),
-                        let url = attempt.playbackURL
-                    else { return nil }
-                    return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
-                }
-            }
-            if !excluding.contains(dduoID) {
-                group.addTask {
-                    guard let url = await DduoSource.resolve4K(
-                        title: title, year: year, partIndex: partIndex)
-                    else { return nil }
-                    return JuziResolved(url: url, source: dduoID, sourceCN: "4K", is4K: false)
-                }
-            }
-            if !excluding.contains(dduoCO4KID) {
-                group.addTask {
-                    guard let url = await DduoSource.resolveCO4K(
-                        title: title, year: year, partIndex: partIndex)
-                    else { return nil }
-                    return JuziResolved(url: url, source: dduoCO4KID, sourceCN: "4K", is4K: false)
-                }
-            }
-            if !excluding.contains(hhkanAppID) {
-                group.addTask {
-                    guard let url = await HhkanSource.resolveApp4K(
-                        title: title, year: year, partIndex: partIndex)
-                    else { return nil }
-                    return JuziResolved(url: url, source: hhkanAppID, sourceCN: "4K", is4K: false)
-                }
-            }
-            if !excluding.contains(lxyy789ID) {
-                group.addTask {
-                    guard let url = await LxyySource.resolve789(
-                        title: title, year: year, partIndex: partIndex)
-                    else { return nil }
-                    return JuziResolved(url: url, source: lxyy789ID, sourceCN: "1080P", is4K: false)
-                }
-            }
-            if !excluding.contains(hhkanID) {
-                group.addTask {
-                    guard let url = await HhkanSource.resolve4K(
-                        title: title, year: year, partIndex: partIndex)
-                    else { return nil }
-                    return JuziResolved(url: url, source: hhkanID, sourceCN: "4K", is4K: false)
-                }
-            }
-            group.addTask {
-                for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).prefix(4) {
-                    let rung = cmsOtherID(source.id)
-                    if excluding.contains(rung) { continue }
-                    if let url = await LibreTVSource.resolveEpisodeURL(
-                        title: title, year: year, partIndex: partIndex, source: source)
-                    {
-                        return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
-                    }
-                }
-                return nil
-            }
-            var out: [JuziResolved] = []
-            for await item in group {
-                if let item { out.append(item) }
-            }
-            return out
+        var jobs: [() async -> JuziResolved?] = []
+        for job in highQualityJobs(
+            title: title, year: year, partIndex: partIndex,
+            excluding: excluding, allowCam: false, allowSliderPrompt: false)
+        {
+            jobs.append { await job.operation()?.candidate }
         }
-        // 直链 rung 是同步的，不进任务组，直接按梯子顺序放对位置。
-        var ordered: [JuziResolved] = []
+        for source in LibreTVSource.fallbackSources(excludingCurrent: currentSourceID).prefix(4) {
+            let rung = cmsOtherID(source.id)
+            if excluding.contains(rung) { continue }
+            jobs.append {
+                guard let url = await LibreTVSource.resolveEpisodeURL(
+                    title: title, year: year, partIndex: partIndex, source: source)
+                else { return nil }
+                return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
+            }
+        }
+        var ordered = await collectCandidates(deadline: 20, jobs: jobs)
         if !excluding.contains(cmsDirectID), !directIsCam, partIndex < directEpisodes.count {
             ordered.append(JuziResolved(
                 url: directEpisodes[partIndex].url,
                 source: cmsDirectID, sourceCN: "1080P", is4K: false))
         }
-        // 按梯子顺序排：4K（洛雪→ZJ4K→好好看超清2）→ 789 → 直链
-        // → 其他源 → 937 → 麒麟。
-        let rank: [String: Int] = [
-            lxyyID: 0, dduoID: 1, dduoCO4KID: 2, hhkanAppID: 3,
-            hhkanID: 4, lxyy789ID: 5, cmsDirectID: 6,
-            parse937ID: 8, qilinID: 9, kankanyaID: 10,
-        ]
-        func rankOf(_ item: JuziResolved) -> Int {
-            if let r = rank[item.source] { return r }
-            if item.source.hasPrefix("cms-") { return 7 }
-            return 9
-        }
-        ordered.append(contentsOf: found)
-        // 整体按梯子顺序排（直链先放进数组、不能让它抢掉片库的 1080P 位置）。
-        ordered.sort { rankOf($0) < rankOf($1) }
-        // 同画质只留第一个（面板列档位，不是列源）。
-        // 720P 不要：v1.0.23 起影视只留 4K 和 1080P，任何 720P 档都不列。
+        ordered.sort { rank(of: $0.source) < rank(of: $1.source) }
         var seenLabels = Set<String>()
         var deduped: [JuziResolved] = []
         for item in ordered
         where item.sourceCN != "720P" && seenLabels.insert(item.sourceCN).inserted {
             deduped.append(item)
         }
-        // 1080P 档一位都没有：试 937 与麒麟兜底。
-        // 平台原地址平时不取（洛雪那路 PoW + 搜索 + 详情整套重跑一次
-        // 要 20 秒），只有这里需要时才调一次。
         if !deduped.contains(where: { $0.sourceCN == "1080P" }) {
-            if platformURLs.isEmpty {
-                platformURLs = await LxyySource.platformURLs(
+            let platformURLs = await withTimeout(8) {
+                await LxyySource.platformURLs(
                     title: title, year: year, partIndex: partIndex)
-            }
-            if !excluding.contains(parse937ID),
-               let url = await Parse937Resolver.resolve(platformURLs: platformURLs)
-            {
-                deduped.append(JuziResolved(
-                    url: url, source: parse937ID, sourceCN: "1080P", is4K: false))
-            } else if !excluding.contains(qilinID) {
-                for platformURL in platformURLs {
-                    if let url = await QilinResolver.resolve(platformURL: platformURL) {
-                        deduped.append(JuziResolved(
-                            url: url, source: qilinID, sourceCN: "1080P", is4K: false))
-                        break
-                    }
+            } ?? []
+            var fallbackJobs: [() async -> JuziResolved?] = []
+            if !excluding.contains(parse937ID), !platformURLs.isEmpty {
+                fallbackJobs.append {
+                    guard let url = await Parse937Resolver.resolve(
+                        platformURLs: platformURLs)
+                    else { return nil }
+                    return JuziResolved(
+                        url: url, source: parse937ID, sourceCN: "1080P", is4K: false)
                 }
             }
-            // 1080P 档仍一位都没有：看看鸭 rc 最后兜底。
-            if !deduped.contains(where: { $0.sourceCN == "1080P" }),
-                !excluding.contains(kankanyaID),
-                let url = await KankanyaSource.resolve(
-                    title: title, year: year, partIndex: partIndex)
-            {
-                deduped.append(JuziResolved(
-                    url: url, source: kankanyaID, sourceCN: "1080P", is4K: false))
+            if !excluding.contains(qilinID), !platformURLs.isEmpty {
+                fallbackJobs.append {
+                    for platformURL in platformURLs {
+                        if let url = await QilinResolver.resolve(platformURL: platformURL) {
+                            return JuziResolved(
+                                url: url, source: qilinID, sourceCN: "1080P", is4K: false)
+                        }
+                    }
+                    return nil
+                }
+            }
+            if !excluding.contains(kankanyaID) {
+                fallbackJobs.append {
+                    guard let url = await KankanyaSource.resolve(
+                        title: title, year: year, partIndex: partIndex)
+                    else { return nil }
+                    return JuziResolved(
+                        url: url, source: kankanyaID, sourceCN: "1080P", is4K: false)
+                }
+            }
+            let fallback = await collectCandidates(deadline: 12, jobs: fallbackJobs)
+                .sorted { rank(of: $0.source) < rank(of: $1.source) }
+            if let first = fallback.first {
+                deduped.append(first)
             }
         }
+        ladderLog("allCandidates \(deduped.map(\.source).joined(separator: ","))")
         return deduped
     }
 
@@ -1299,37 +1539,13 @@ enum QualityLadder {
         return nil
     }
 
-    /// Juzi 路（默认路）的前置 4K：线路选“自动”时先试洛雪 4K，
-    /// 没有/播不了再试多多 ZJ4K 4K，再没有才走 Juzi 自己的线路
-    ///（含 4K-3）；手动选了线的尊重用户选择。
-    /// gate 出滑块时这里也弹验证页（用户点了播放、正等着播）。
+    /// Juzi 路（默认路）的前置 4K：线路选“自动”时先竞速高画质 rung
+    ///（7 秒预算），没有再走 Juzi 自己的线路（含 4K-3）；
+    /// 手动选了线的尊重用户选择。撞滑块不弹页挡播放（有 Juzi 线落回）。
     static func lxyyCandidate(title: String, year: String?, partIndex: Int) async -> JuziResolved? {
-        if let attempt = await LxyySource.resolve4K(
-            title: title, year: year, partIndex: partIndex, allowSliderPrompt: true),
-            let url = attempt.playbackURL
-        {
-            return JuziResolved(url: url, source: lxyyID, sourceCN: "4K", is4K: false)
-        }
-        if let url = await DduoSource.resolve4K(
-            title: title, year: year, partIndex: partIndex)
-        {
-            return JuziResolved(url: url, source: dduoID, sourceCN: "4K", is4K: false)
-        }
-        if let url = await DduoSource.resolveCO4K(
-            title: title, year: year, partIndex: partIndex)
-        {
-            return JuziResolved(url: url, source: dduoCO4KID, sourceCN: "4K", is4K: false)
-        }
-        if let url = await HhkanSource.resolveApp4K(
-            title: title, year: year, partIndex: partIndex)
-        {
-            return JuziResolved(url: url, source: hhkanAppID, sourceCN: "4K", is4K: false)
-        }
-        if let url = await HhkanSource.resolve4K(
-            title: title, year: year, partIndex: partIndex)
-        {
-            return JuziResolved(url: url, source: hhkanID, sourceCN: "4K", is4K: false)
-        }
-        return nil
+        let jobs = highQualityJobs(
+            title: title, year: year, partIndex: partIndex,
+            excluding: [lxyy789ID], allowCam: false, allowSliderPrompt: false)
+        return await raceCandidates(deadline: 7, jobs: jobs)
     }
 }
