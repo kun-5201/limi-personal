@@ -24,6 +24,9 @@ final class PlayerSession: ObservableObject {
 
     @Published var resolved: [ResolvedURL] = []
     @Published var selectedQuality: ResolvedURL?
+    /// 当前在播资源的估算大小文字（v1.0.32）：只供详情页元信息区显示，
+    /// 画质面板和播放页不加。nil = 还没算出/拿不到，详情页显示“—”。
+    @Published var currentResourceSizeText: String?
     @Published var isResolving = false
     @Published var errorMessage: String?
     /// 进过一次播放（点播/历史续播/切集）后为 true：内嵌播放器据此从
@@ -279,6 +282,7 @@ final class PlayerSession: ObservableObject {
             url: option.url, source: option.id, sourceCN: option.label, is4K: false)
         loadGeneration += 1
         player.load(urlString: option.url, startTime: position)
+        refreshCurrentResourceSize()
         isResolving = false
         startDirectWatchdog(generation: loadGeneration, part: currentPart)
     }
@@ -326,6 +330,7 @@ final class PlayerSession: ObservableObject {
         player.pause()
         resolved = []
         selectedQuality = nil
+        currentResourceSizeText = nil
         failedQualityIds = []
         juziFailedSources = []
         juziCurrentSource = nil
@@ -372,6 +377,7 @@ final class PlayerSession: ObservableObject {
                     loadGeneration += 1
                     AppLog.log("[player] load part=\(part) source=\(directSource ?? "-") host=\(ladderHost(directURL))")
                     player.load(urlString: directURL, startTime: resumeFrom)
+                    refreshCurrentResourceSize()
                     isResolving = false
                     // 直连都启动看门狗：CMS 路 directSource 是 nil，
                     // 但拉不到流时一样会卡黑屏，一样要换线/报错。
@@ -395,6 +401,7 @@ final class PlayerSession: ObservableObject {
                 resolved = [item]
                 selectedQuality = item
                 player.load(url: local, startTime: resumeFrom)
+                refreshCurrentResourceSize()
                 startProgressReporting()
                 saveLocalHistory()
                 isResolving = false
@@ -424,6 +431,7 @@ final class PlayerSession: ObservableObject {
             }
             selectedQuality = chosen
             player.load(urlString: chosen.url, startTime: resumeFrom)
+            refreshCurrentResourceSize()
             startProgressReporting()
             saveLocalHistory()
             // 弹幕：先拉 0–600 秒窗口，播到接近末尾时再拉下一段（tick 里判断）。
@@ -462,6 +470,25 @@ final class PlayerSession: ObservableObject {
         preferredQualityName = item.name
         selectedQuality = item
         player.load(urlString: item.url, startTime: position)
+        refreshCurrentResourceSize()
+    }
+
+    /// 异步算当前在播资源的大小（详情页元信息区显示用），不阻塞起播；
+    /// 结果按 URL 缓存在 ResourceSize 里，同一集切画质回来不重复请求。
+    /// 算的时候已经切集/换线了就丢弃，不把旧集大小盖到新集上。
+    func refreshCurrentResourceSize() {
+        guard let item = selectedQuality else { return }
+        let url = item.url
+        let bitrate = item.bitrate
+        let duration = player.duration
+        Task { [weak self] in
+            let info = await ResourceSize.size(
+                for: url, bitrateKbps: bitrate, durationHint: duration)
+            await MainActor.run {
+                guard let self, self.selectedQuality?.url == url else { return }
+                self.currentResourceSizeText = info?.displayText
+            }
+        }
     }
 
     /// 下一集：分集列表里当前集的后一个；没有时不切（横屏下一集按钮置灰）。
@@ -572,6 +599,7 @@ final class PlayerSession: ObservableObject {
         selectedQuality = item
         loadGeneration += 1
         player.load(urlString: urlString, startTime: 0)
+        refreshCurrentResourceSize()
         isResolving = false
         startDirectWatchdog(generation: loadGeneration, part: currentPart)
     }

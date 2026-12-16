@@ -45,16 +45,23 @@ struct LibreTVDetailView: View {
     private var juziEpisodeNames: [String] {
         juziEpisodes.map { JuziSource.episodeName($0) }
     }
-    /// 详情页的简介：另一条路用 vod_content；默认路用 intro/brief（带 <p> 标签，先剥掉）。
+    /// 详情页的简介：另一条路用 vod_content；默认路用 intro/brief。
+    /// 两边都可能带 <p>…</p> 原始标签，渲染前统一剥掉（v1.0.32 修：
+    /// CMS 路之前没剥，标签直接显示在简介里）。
     private var detailIntro: String? {
         if isJuzi {
-            let raw = juziDetail?.intro ?? juziDetail?.brief ?? ""
-            let stripped = raw.replacingOccurrences(
-                of: "<[^>]+>", with: "", options: .regularExpression)
-            let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+            return stripHTMLTags(juziDetail?.intro ?? juziDetail?.brief)
         }
-        return detail?.content
+        return stripHTMLTags(detail?.content)
+    }
+
+    /// 起播前估算的资源大小文字（v1.0.32）：CMS 路用选中集的默认直链估算；
+    /// 默认路起播前没有直链（token 现解析），拿不到显示“—”，起播后
+    /// 显示会话里当前在播资源的大小。
+    @State private var prePlaySizeText: String?
+
+    private var resourceSizeText: String {
+        playerSession.currentResourceSizeText ?? prePlaySizeText ?? "—"
     }
 
     private let bg = AnimerepTokens.darkBackground
@@ -177,6 +184,11 @@ struct LibreTVDetailView: View {
                     .font(.animerepBody(size: AnimerepTokens.size14))
                     .foregroundColor(text2)
             }
+            // 资源大小只在详情页元信息区显示（v1.0.32，用户定）：
+            // 起播前默认线路估算，起播后当前在播资源，拿不到“—”。
+            Text("资源大小 \(resourceSizeText)")
+                .font(.animerepBody(size: AnimerepTokens.size14))
+                .foregroundColor(text2)
             if let remarks = video.remarks, !remarks.isEmpty {
                 Text(remarks)
                     .font(.animerepBody(size: AnimerepTokens.size14))
@@ -390,12 +402,34 @@ struct LibreTVDetailView: View {
             }
         }
         isLoading = false
+        // 起播前先估算选中集的资源大小（异步，不卡页面；默认路无直链跳过）。
+        refreshPrePlaySize()
         // 历史续播：进页默认选中历史记的那一集，自动播起来。
         if let initialPart, errorMessage == nil {
             selectedPart = initialPart
+            refreshPrePlaySize()
         }
         if autoPlay, errorMessage == nil {
             playSelected()
+        }
+    }
+
+    /// 起播前资源大小估算：CMS 路拿选中集的默认直链算（结果按 URL 缓存，
+    /// 切集回来不重复请求）；默认路起播前没有直链，不解析、不估算，
+    /// 显示“—”，起播后由会话的当前大小接管。失败只写日志、显示“—”。
+    private func refreshPrePlaySize() {
+        guard !isJuzi, let part = currentPart,
+              let episode = episodes.first(where: { $0.name == part })
+        else { return }
+        let url = episode.url
+        Task {
+            let info = await ResourceSize.size(for: url)
+            await MainActor.run {
+                // 期间切了集：旧集结果不盖新集。
+                guard episodes.first(where: { $0.name == currentPart })?.url == url
+                else { return }
+                prePlaySizeText = info?.displayText
+            }
         }
     }
 

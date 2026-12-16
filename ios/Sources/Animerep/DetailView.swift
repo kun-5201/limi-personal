@@ -59,6 +59,9 @@ struct DetailView: View {
     @State private var commentsLoaded = false
     @State private var showFullContent = false
     @State private var recommendations: [Video] = []
+    /// 起播前估算的资源大小文字（v1.0.32）：后台解析默认线路估算；
+    /// 起播后显示会话里当前在播资源的大小，拿不到显示“—”。
+    @State private var prePlaySizeText: String?
     @State private var showFeedback = false
     @State private var showLogin = false
     @State private var showShare = false
@@ -266,7 +269,8 @@ struct DetailView: View {
             metaRow
             actionRow
             episodeSection
-            if let content = detail?.content, !content.isEmpty {
+            // 简介可能带 <p>…</p> 原始标签，渲染前剥掉（v1.0.32）。
+            if let content = stripHTMLTags(detail?.content), !content.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("简介")
                         .font(.animerepDisplay(size: AnimerepTokens.size20, weight: .semibold))
@@ -309,15 +313,22 @@ struct DetailView: View {
         let items = [
             detail?.year, detail?.area, detail?.type,
         ].compactMap { $0 }.filter { !$0.isEmpty }
-        return Group {
+        return VStack(alignment: .leading, spacing: 4) {
             if !items.isEmpty {
                 Text(items.joined(separator: " / "))
                     .font(.animerepBody(size: AnimerepTokens.size14))
                     .foregroundColor(text2)
                     .lineLimit(2)
-                    .padding(.horizontal)
+            }
+            // 资源大小只在详情页元信息区显示（v1.0.32，用户定）：
+            // 起播前默认线路估算，起播后当前在播资源，拿不到“—”。
+            if detail != nil {
+                Text("资源大小 \(playerSession.currentResourceSizeText ?? prePlaySizeText ?? "—")")
+                    .font(.animerepBody(size: AnimerepTokens.size14))
+                    .foregroundColor(text2)
             }
         }
+        .padding(.horizontal)
     }
 
     private var actionRow: some View {
@@ -642,6 +653,10 @@ struct DetailView: View {
             }
             if autoPlay, selectedPart == initialPart, initialPart != nil {
                 playSelected(startTime: resumeTime)
+            } else {
+                // 起播前估算资源大小（后台跑，不卡页面；自动续播时
+                // 会话起播后自己会算，不重复解析）。
+                refreshPrePlaySize()
             }
             await loadRecommendations()
         } catch {
@@ -657,6 +672,49 @@ struct DetailView: View {
             recommendations = data.items.filter { $0.id != video.id }
         } catch {
             recommendations = []
+        }
+    }
+
+    /// 起播前资源大小估算：后台解析当前集默认线路（和点播同一套
+    /// playSource + PlayResolver，默认清晰度偏好也一致：H.264 优先、
+    /// 非 4K 次之），拿默认那档地址估算。失败只写日志、显示“—”，
+    /// 不弹错、不挡点播；点播时照常重新解析，不复用这里的地址。
+    private func refreshPrePlaySize() {
+        guard let group = currentGroup, let part = currentPart else { return }
+        // 已下载的本集直接用本地文件大小，不用解析。
+        if let local = downloads.localFile(vid: video.id, part: part) {
+            let url = local.absoluteString
+            Task {
+                let info = await ResourceSize.size(for: url)
+                await MainActor.run { prePlaySizeText = info?.displayText }
+            }
+            return
+        }
+        let vid = video.id
+        Task {
+            do {
+                let sources = try await api.playSource(vid: vid, play: group.play, part: part)
+                guard let source = sources.first else { return }
+                let urls = try await PlayResolver.resolve(source: source)
+                let chosen = urls.first(where: { $0.isAVC })
+                    ?? urls.first(where: {
+                        !$0.name.localizedCaseInsensitiveContains("4K") && !$0.isHEVC
+                    })
+                    ?? urls.first(where: { !$0.isHEVC })
+                    ?? urls.first
+                guard let chosen else { return }
+                let info = await ResourceSize.size(
+                    for: chosen.url, bitrateKbps: chosen.bitrate)
+                await MainActor.run {
+                    // 期间切了集/已起播：不盖会话的当前大小。
+                    guard currentPart == part,
+                          playerSession.currentResourceSizeText == nil
+                    else { return }
+                    prePlaySizeText = info?.displayText
+                }
+            } catch {
+                AppLog.log("[size] anime preplay resolve fail=\(error.localizedDescription)")
+            }
         }
     }
 

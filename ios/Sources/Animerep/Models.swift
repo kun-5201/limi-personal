@@ -342,3 +342,42 @@ struct LocalHistoryItem: Codable, Identifiable {
         providerRaw == "juzi" || providerRaw == "cms"
     }
 }
+
+/// 简介剥 HTML 标签（v1.0.32）：CMS 的 vod_content、默认路 intro/brief、
+/// 动漫共和国 content 都可能带 <p>…</p>、<br> 等原始标签，直接 Text 显示
+/// 会把标签露出来。渲染前统一剥：<br>/<p> 等块级标签转换行，其余标签删掉，
+/// 常见实体解码，连续空行收成一行。剥完为空回 nil，界面就不显示简介。
+func stripHTMLTags(_ raw: String?) -> String? {
+    guard let raw, !raw.isEmpty else { return nil }
+    var text = raw
+    // 块级/换行标签先转换行，再删其余标签。
+    text = text.replacingOccurrences(
+        of: "(?i)<\\s*br\\s*/?\\s*>", with: "\n", options: .regularExpression)
+    text = text.replacingOccurrences(
+        of: "(?i)</\\s*(p|div|li|tr|h[1-6])\\s*>", with: "\n", options: .regularExpression)
+    text = text.replacingOccurrences(
+        of: "<[^>]+>", with: "", options: .regularExpression)
+    // 常见实体（顺序：&amp; 最后，避免二次解码）。
+    let entities: [(String, String)] = [
+        ("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"),
+        ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"),
+        ("&amp;", "&"),
+    ]
+    for (entity, replacement) in entities {
+        text = text.replacingOccurrences(of: entity, with: replacement)
+    }
+    // 每行去首尾空白，连续空行收成一行。
+    var lines: [String] = []
+    for line in text.components(separatedBy: .newlines) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            if let last = lines.last, !last.isEmpty { lines.append("") }
+        } else {
+            lines.append(trimmed)
+        }
+    }
+    while lines.first?.isEmpty == true { lines.removeFirst() }
+    while lines.last?.isEmpty == true { lines.removeLast() }
+    let result = lines.joined(separator: "\n")
+    return result.isEmpty ? nil : result
+}
