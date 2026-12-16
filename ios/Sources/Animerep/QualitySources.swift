@@ -27,8 +27,12 @@ import ImageIO
 /// 内置 CMS 从 5 条加到 11 条（见 LibreTVSource.builtInSources）。
 ///
 /// v1.0.28：好好看 hhkan2 超清2 进 4K 梯队（洛雪、ZJ4K 之后，
-/// 韩剧兜底；用户定放 4K 档、不按画质实测分档；同站“4K”线
-/// 网页端仅供 APP、提不出来不接，见 HhkanSource）。
+/// 韩剧兜底；用户定放 4K 档、不按画质实测分档）。
+/// v1.0.29：统一接入三条新接口——多多 CO4K（App 接口，韩剧覆盖
+/// 稀、常缺集，缺集自动落回）、好好看极速蓝光 dujia1（App 接口，
+/// 实测与超清2 同 /1920/ 文件，画质未实测勿称真 4K，仍按用户
+/// 要求放 4K 档，排超清2 网页路之前）、看看鸭 rc（普通画质，
+/// 1080P 档最后兜底，屏蔽 rh 假源/rf 已停线）。
 ///
 /// 动漫走动漫共和国那路不变（这里只管电影电视剧）。
 /// 源名/源地址只在内部流转（换线、历史续播路由用），界面上不显示。
@@ -967,6 +971,9 @@ enum QilinResolver {
 enum QualityLadder {
     static let lxyyID = "lxyy-4k"
     static let dduoID = "dduo-zj4k"
+    static let dduoCO4KID = "dduo-co4k"
+    static let hhkanAppID = "hhkan-app-4k"
+    static let kankanyaID = "kankanya-rc"
     static let lxyy789ID = "lxyy-789"
     static let cmsDirectID = "cms-direct"
     static let hhkanID = "hhkan-4k"
@@ -1010,9 +1017,33 @@ enum QualityLadder {
             }
         }
 
-        // 1c. 好好看超清2（用户定放 4K 档、不按画质实测分档；
-        // 见 HhkanSource）。排在洛雪、ZJ4K 之后做韩剧兜底：
-        // 它们基本不收韩剧，这条收。解析失败回 nil，继续往下走。
+        // 1c. 多多 CO4K（App 接口）：韩剧覆盖稀、常只有前几集，
+        // 缺集/Not Found 回 nil 自动落回，不黑屏。排在好好看之前：
+        // CO4K 直链文件体积大（实测单集数 GB 级 DASH），更接近
+        // 4K 档定位；画质未实测，不称真 4K。
+        if !excluding.contains(dduoCO4KID) {
+            if let url = await DduoSource.resolveCO4K(
+                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+            {
+                return JuziResolved(url: url, source: dduoCO4KID, sourceCN: "4K", is4K: false)
+            }
+        }
+
+        // 1d. 好好看极速蓝光 dujia1（App 接口，原网页组35“4K”线）：
+        // 实测与超清2 同一 /1920/ 文件，画质未实测勿称真 4K，
+        // 仍按用户要求放 4K 档。排超清2 网页路之前：App 路播前
+        // 现解签名直链、不用过网页验证；失败再落网页路。
+        if !excluding.contains(hhkanAppID) {
+            if let url = await HhkanSource.resolveApp4K(
+                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+            {
+                return JuziResolved(url: url, source: hhkanAppID, sourceCN: "4K", is4K: false)
+            }
+        }
+
+        // 1e. 好好看超清2 网页路（用户定放 4K 档、不按画质实测
+        // 分档；见 HhkanSource）。排在洛雪、ZJ4K、CO4K、极速蓝光
+        // 之后做韩剧兜底：它们基本不收韩剧，这条收。
         if !excluding.contains(hhkanID) {
             if let url = await HhkanSource.resolve4K(
                 title: title, year: year, partIndex: partIndex, allowCam: allowCam)
@@ -1079,6 +1110,18 @@ enum QualityLadder {
                 }
             }
         }
+
+        // 7. 看看鸭 rc（普通画质，韩剧最高 1080P）：1080P 档
+        // 最后兜底，前面全灭才试；屏蔽 rh 假源/rf 已停线，
+        // rc 死链回 nil，最终报没有可播线路。
+        if !excluding.contains(kankanyaID) {
+            if let url = await KankanyaSource.resolve(
+                title: title, year: year, partIndex: partIndex, allowCam: allowCam)
+            {
+                return JuziResolved(
+                    url: url, source: kankanyaID, sourceCN: "1080P", is4K: false)
+            }
+        }
         return nil
     }
 
@@ -1112,6 +1155,22 @@ enum QualityLadder {
                         title: title, year: year, partIndex: partIndex)
                     else { return nil }
                     return JuziResolved(url: url, source: dduoID, sourceCN: "4K", is4K: false)
+                }
+            }
+            if !excluding.contains(dduoCO4KID) {
+                group.addTask {
+                    guard let url = await DduoSource.resolveCO4K(
+                        title: title, year: year, partIndex: partIndex)
+                    else { return nil }
+                    return JuziResolved(url: url, source: dduoCO4KID, sourceCN: "4K", is4K: false)
+                }
+            }
+            if !excluding.contains(hhkanAppID) {
+                group.addTask {
+                    guard let url = await HhkanSource.resolveApp4K(
+                        title: title, year: year, partIndex: partIndex)
+                    else { return nil }
+                    return JuziResolved(url: url, source: hhkanAppID, sourceCN: "4K", is4K: false)
                 }
             }
             if !excluding.contains(lxyy789ID) {
@@ -1158,12 +1217,13 @@ enum QualityLadder {
         // 按梯子顺序排：4K（洛雪→ZJ4K→好好看超清2）→ 789 → 直链
         // → 其他源 → 937 → 麒麟。
         let rank: [String: Int] = [
-            lxyyID: 0, dduoID: 1, hhkanID: 2, lxyy789ID: 3,
-            cmsDirectID: 4, parse937ID: 6, qilinID: 7,
+            lxyyID: 0, dduoID: 1, dduoCO4KID: 2, hhkanAppID: 3,
+            hhkanID: 4, lxyy789ID: 5, cmsDirectID: 6,
+            parse937ID: 8, qilinID: 9, kankanyaID: 10,
         ]
         func rankOf(_ item: JuziResolved) -> Int {
             if let r = rank[item.source] { return r }
-            if item.source.hasPrefix("cms-") { return 5 }
+            if item.source.hasPrefix("cms-") { return 7 }
             return 9
         }
         ordered.append(contentsOf: found)
@@ -1198,6 +1258,15 @@ enum QualityLadder {
                         break
                     }
                 }
+            }
+            // 1080P 档仍一位都没有：看看鸭 rc 最后兜底。
+            if !deduped.contains(where: { $0.sourceCN == "1080P" }),
+                !excluding.contains(kankanyaID),
+                let url = await KankanyaSource.resolve(
+                    title: title, year: year, partIndex: partIndex)
+            {
+                deduped.append(JuziResolved(
+                    url: url, source: kankanyaID, sourceCN: "1080P", is4K: false))
             }
         }
         return deduped
@@ -1245,6 +1314,16 @@ enum QualityLadder {
             title: title, year: year, partIndex: partIndex)
         {
             return JuziResolved(url: url, source: dduoID, sourceCN: "4K", is4K: false)
+        }
+        if let url = await DduoSource.resolveCO4K(
+            title: title, year: year, partIndex: partIndex)
+        {
+            return JuziResolved(url: url, source: dduoCO4KID, sourceCN: "4K", is4K: false)
+        }
+        if let url = await HhkanSource.resolveApp4K(
+            title: title, year: year, partIndex: partIndex)
+        {
+            return JuziResolved(url: url, source: hhkanAppID, sourceCN: "4K", is4K: false)
         }
         if let url = await HhkanSource.resolve4K(
             title: title, year: year, partIndex: partIndex)

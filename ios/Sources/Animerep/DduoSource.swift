@@ -27,8 +27,17 @@ import Foundation
 ///
 /// 风险：finger/sk 是当前 WASM 构建的常量，站方重编 WASM 就可能换掉；
 /// 解码失败/没这部片都回 nil，梯子自动往下一 rung 走，不黑屏、不报错卡死。
-/// BB蓝光（BBA）仍是 1920×804 不是 4K，不接；CO4K 是 APP 专属，网页端
-/// 不给解，不接。
+/// BB蓝光（BBA）仍是 1920×804 不是 4K，不接。
+///
+/// CO4K 已接入（见 resolveCO4K）：网页端不给解（PLATFORM_NOT_ALLOWED），
+/// 改走多多 App 接口（签名头 + AES-128-GCM 加密响应，2026-12-16 实测
+/// 不登录、不付费能解韩剧与电影）。韩剧覆盖稀、常只有前几集，缺集/
+/// 上游 Not Found 一律回 nil 落回其他线，不能拿最后一集冒充缺的集；
+/// 画质未实测（只确认真流），勿称真 4K，按用户要求放 4K 档。
+/// 直链 mpd/m3u8 两种都返回（VLC 播），不加 Referer（bilivideo 分片
+/// 带 bilibili Referer 反而 403）；auth_key 短时效，每次播前现解、
+/// 不缓存。App 签名/密钥常量绑当前 App 版本，站方换包/换证书就失效，
+/// 失效时回 nil 自动落下一 rung。
 enum DduoSource {
     static let base = "https://dduotv01.top"
 
@@ -92,6 +101,319 @@ enum DduoSource {
         guard !episodes.isEmpty else { return nil }
         if episodes.count == 1 { return episodes[0] }
         return episodes[min(partIndex, episodes.count - 1)]
+    }
+
+    // MARK: - CO4K（App 接口）
+
+    /// App 接口域名：主 duoduotv.top，请求失败时同路径兜底
+    /// dduotv01.top（同后端，实测响应一致）。ZJ4K 网页端仍用 base。
+    private static let appBases = ["https://duoduotv.top", "https://dduotv01.top"]
+    private static let appID = "com.sunshine.tv"
+    private static let appVersionCode = "8"
+    private static let appVersionName = "1.6.1"
+    private static let co4kSourceName = "CO4K"
+
+    // App 签名/解密常量（绑当前 App 版本，换包需更新）：分片字节
+    // 数组 + XOR 混淆，运行时拼装，不明文整串存放。
+    private static let appSeed: [UInt8] = [
+        0x6D, 0x2A, 0xC4, 0x19, 0x87, 0xF0, 0x35, 0x5B,
+        0xA2, 0x0E, 0xD9, 0x64, 0x71, 0xB8, 0x23, 0x9C,
+    ]
+    private static let appFingerBlob: [[UInt8]] = [
+        [0x98, 0xD7, 0x75, 0xAB, 0x66, 0x85, 0x0F, 0x74],
+        [0xD8, 0x9C, 0x1B, 0xCB, 0xCE, 0x21, 0x55, 0xCF],
+        [0x5D, 0x58, 0x50, 0xAE, 0x5C, 0x06, 0xDA, 0x50],
+        [0xFF, 0x3B, 0xBB, 0xF5, 0xBD, 0x61, 0xD4, 0x80],
+        [0x5B, 0x74, 0x80, 0x0E, 0x05, 0x50, 0xE8, 0xA6],
+        [0xBA, 0x4B, 0xFE, 0x25, 0x13, 0x31, 0x80, 0x5B],
+        [0xF8, 0x38, 0xFC, 0x3A, 0xF1, 0x11, 0xB8, 0x80],
+        [0x6C, 0xE9, 0xDE, 0x5D, 0x5F, 0xC2, 0xB7, 0x20],
+        [0xB3, 0x92, 0x59],
+    ]
+    private static let appSKBlob: [[UInt8]] = [
+        [0x67, 0x25, 0x8A, 0x65, 0xCB, 0x56, 0xA6, 0xA6],
+        [0x7E],
+    ]
+    private static let appKeyBlob: [[UInt8]] = [
+        [0xEF, 0xC3, 0x50, 0xDC, 0x09, 0xD4, 0x14, 0x61, 0xF9, 0x90, 0x0C, 0xEA, 0xB4, 0x3A, 0x02, 0xA2],
+        [0x1C, 0x37, 0x59, 0x93, 0x36, 0x0B, 0xF9, 0x3B, 0x92, 0x68, 0xDA, 0xFE, 0xE6, 0x07, 0xCA, 0xAF],
+        [0x5C, 0x61, 0xBE, 0x65, 0x62, 0x75, 0xF6, 0xCA, 0x8C, 0x25, 0xEF, 0x09, 0x1E, 0x56, 0xA0, 0x48],
+        [0xA6, 0x5C, 0xE1, 0x76, 0x91, 0x68, 0x98, 0x95, 0x7A, 0xCF, 0xBB, 0x46, 0x0F, 0xAB, 0xB2, 0x05],
+        [0xA3, 0x80, 0x0B, 0x1E, 0xC7, 0x90, 0x49, 0xA1, 0x2B, 0xDC, 0x41, 0xB0, 0x76, 0xF4, 0x5D, 0xE9],
+        [0xCE, 0xFD, 0x09, 0xCC, 0xF3, 0xDE, 0x30, 0x7B, 0xCF, 0xB6, 0x1D, 0xAB, 0xA4, 0xC0, 0x14, 0xFD],
+        [0x05, 0x26, 0x6A, 0xAB, 0x26, 0x36, 0x35, 0x0B, 0xD0, 0x79, 0x2C, 0xCB, 0xC6, 0x15, 0xD8, 0xBC],
+        [0x64, 0x12, 0xBD, 0xB7, 0x59, 0x20, 0xCA, 0xD0, 0xB5, 0x1B, 0xF0, 0x1E, 0xC6, 0x63, 0xF2, 0x51],
+        [0x60, 0x4C, 0xCC, 0x4E, 0x84, 0x5B, 0x94, 0xE4, 0x79, 0x1B, 0x8A, 0x7C, 0x25, 0xB7, 0xA1, 0x0D],
+        [0x8A, 0xB7, 0xDB, 0x05, 0xB9, 0x9F, 0x66, 0xB5, 0x08, 0xE8, 0x5C, 0x7A, 0x6D, 0x8A, 0x5F, 0x37],
+        [0xCD, 0xE3, 0x35, 0xE1, 0xE2, 0xF3, 0x6C, 0x46, 0x1F, 0xA6, 0x61, 0x80, 0x8C, 0xD1, 0x01, 0xFC],
+        [0x27, 0xD0, 0x7F, 0xF6, 0x18, 0xE2, 0x12, 0x12, 0xF4, 0x5C, 0x3E, 0xC4, 0x8F, 0x21, 0x30, 0x8F],
+        [0x22, 0x0D, 0x8D, 0x95, 0x42, 0x01, 0xC9, 0x24, 0xBD, 0x5E, 0xCC, 0x36, 0xFC, 0x7A, 0xFE, 0x55],
+        [0x4F, 0x71, 0x83, 0x4A, 0x78, 0x48, 0xBA, 0xF0, 0x52, 0x28, 0x9E, 0x25, 0x2A, 0x40, 0x90, 0x7D],
+        [0x98, 0xA6, 0xFE, 0x39, 0xA9, 0xBB, 0xB4, 0x86, 0x7B, 0xD9, 0xA0, 0x76, 0x79, 0x96, 0x5D, 0x3F],
+        [0xED, 0x9C, 0x26, 0x2D, 0xD4, 0xAA, 0x46, 0x54, 0x3A, 0x8F, 0x7A, 0x9E, 0x4F, 0xEB, 0x6B, 0xD8],
+        [0xEA, 0xC2, 0x4F, 0xC0, 0x01, 0xD6, 0x01, 0x6B, 0xF9, 0x84, 0x0B, 0xE2, 0xBF, 0x37, 0x20, 0x94],
+        [0x09, 0x3D, 0x5C, 0x8B, 0x35, 0x11, 0xE3, 0x31, 0x97, 0x6A, 0xD0, 0xFC, 0xE7, 0x06, 0xCA, 0xAC],
+        [0x5E, 0x67, 0xA5, 0x61, 0x67, 0x6F, 0xEA, 0xCA, 0x98, 0x3E, 0xEA, 0x1B, 0x00, 0x54, 0x82, 0x75],
+        [0xB6, 0x56, 0xF7, 0x6C, 0x98, 0x64, 0x86, 0x97, 0x72, 0xC8, 0xBF, 0x5B, 0x06, 0xA7, 0xAB, 0x1F],
+        [0xBA, 0x8C, 0x10, 0x0E, 0xC3, 0x9B, 0x49, 0xA5, 0x3B, 0xC4, 0x41, 0xA8, 0x78, 0xF0, 0x78, 0xDB],
+        [0xD0, 0xF1, 0x1F, 0xD6, 0xF2, 0xC2, 0x32, 0x7B, 0xC1, 0xA9, 0x1C, 0xBE, 0xAA, 0xC5, 0x0A, 0xEF],
+        [0x1F, 0x20, 0x6B, 0xA3, 0x29, 0x21, 0x34, 0x00, 0xE4, 0x58, 0x2E, 0xE1, 0xF6, 0x10, 0xC4, 0xA7],
+        [0x75, 0x13, 0xB9, 0xAC, 0x51, 0x25, 0xDE, 0xD6, 0xA3, 0x16, 0xF0, 0x18, 0xDD, 0x66, 0xEB, 0x4F],
+        [0x76, 0x42, 0xCD, 0x41, 0x83, 0x50, 0x8E, 0xEB, 0x4A, 0x39, 0x8A, 0x56, 0x17, 0xBB, 0xBD, 0x18],
+        [0x93, 0xB6, 0xDC, 0x07, 0xB7, 0x99, 0x78, 0xB7, 0x0F, 0xE0, 0x51, 0x7C, 0x6D, 0x87, 0x54, 0x3F],
+        [0xD7, 0xED, 0x3E, 0xFB, 0xE5, 0xEC, 0x74, 0x41, 0x3B, 0x99, 0x60, 0xA8, 0xB9, 0xD1, 0x1D, 0xF4],
+        [0x2C, 0xD0, 0x60, 0xED, 0x18, 0xE6, 0x19, 0x12, 0xE3, 0x5B, 0x3E, 0xDE, 0x90, 0x2B, 0x2A, 0x85],
+        [0x2C, 0x03, 0x85, 0x9C, 0x42, 0x14, 0xD3, 0x2A, 0xB9, 0x5A, 0xCD, 0x14, 0xC3, 0x71, 0xE2, 0x5F],
+        [0x4B, 0x7C, 0x81, 0x4F, 0x74, 0x51, 0xB9, 0xF4, 0x57, 0x2F, 0x9A, 0x3E, 0x2E, 0x47, 0x9F, 0x66],
+    ]
+
+    /// 还原混淆分片：逐字节 XOR 种子流 + salt + 位置流。
+    private static func appUnmask(_ fragments: [[UInt8]], salt: UInt8) -> [UInt8] {
+        var out: [UInt8] = []
+        var index = 0
+        for fragment in fragments {
+            for byte in fragment {
+                out.append(
+                    byte ^ appSeed[index % appSeed.count] ^ salt
+                        ^ UInt8(truncatingIfNeeded: index * 29))
+                index += 1
+            }
+        }
+        return out
+    }
+
+    private static var appFinger: String {
+        String(bytes: appUnmask(appFingerBlob, salt: 0xA6), encoding: .utf8) ?? ""
+    }
+
+    private static var appSK: String {
+        String(bytes: appUnmask(appSKBlob, salt: 0x59), encoding: .utf8) ?? ""
+    }
+
+    /// 响应解密密钥：30 把 AES-128 密钥拼成一条混淆流，
+    /// 按响应头序号取对应 16 字节。
+    private static func appKey(index: Int) -> SymmetricKey? {
+        let all = appUnmask(appKeyBlob, salt: 0xC3)
+        let start = index * 16
+        guard index >= 0, start + 16 <= all.count else { return nil }
+        return SymmetricKey(data: Data(all[start..<(start + 16)]))
+    }
+
+    /// CO4K 解析入口：App 搜索 → 详情取 CO4K 组 → 该集 token →
+    /// App 解码拿直链（mpd/m3u8 都返回，VLC 播）。约 28 秒封顶；
+    /// 无 CO4K 组/缺集/Not Found/解码失败都回 nil（梯子继续往下走）。
+    /// auth_key 短时效，每次调用现解、不缓存。
+    /// allowCam=false（默认）时片名带枪版标记的结果不取。
+    static func resolveCO4K(
+        title: String, year: String?, partIndex: Int, allowCam: Bool = false
+    ) async -> String? {
+        await withTimeout(28) {
+            let hits = try await appSearch(title: title)
+            guard let hit = TitleMatch.pick(
+                hits, name: \.name, year: \.year, title: title, videoYear: year,
+                allowCam: allowCam)
+            else { throw QualityError.notFound }
+            let (froms, urls) = try await appDetail(vodId: hit.id)
+            guard let ci = froms.firstIndex(of: co4kSourceName), ci < urls.count else {
+                throw QualityError.notFound
+            }
+            let episodes = parseCO4KEpisodes(urls[ci])
+            guard let ep = co4kEpisode(episodes, partIndex: partIndex) else {
+                throw QualityError.notFound
+            }
+            return try await appDecode(token: ep.token)
+        }
+    }
+
+    /// CO4K 集号取集：按位置取，partIndex 超出 CO4K 集数回 nil
+    ///（CO4K 常只有前几集，不能拿最后一集冒充缺的集，落回其他线）；
+    /// 单集且集名不是「第N集」式（电影正片/语言版）取唯一那集。
+    private static func co4kEpisode(_ episodes: [Episode], partIndex: Int) -> Episode? {
+        guard partIndex >= 0, !episodes.isEmpty else { return nil }
+        if partIndex < episodes.count { return episodes[partIndex] }
+        if episodes.count == 1, !isEpisodicName(episodes[0].name) {
+            return episodes[0]
+        }
+        return nil
+    }
+
+    /// 集名是否「第N集」式（剧集单集不能当电影唯一集冒充后面集数）。
+    private static func isEpisodicName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("第") && trimmed.contains("集")
+    }
+
+    /// CO4K 组分集：每集是 `集名$token`，`#` 分集；token 原样保留
+    ///（不像 zijian 组有固定前缀，不做前缀过滤）。
+    private static func parseCO4KEpisodes(_ group: String) -> [Episode] {
+        group.components(separatedBy: "#").compactMap { part in
+            let pieces = part.split(separator: "$", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pieces.count == 2 else { return nil }
+            let token = String(pieces[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty else { return nil }
+            return Episode(name: String(pieces[0]), token: token)
+        }
+    }
+
+    /// GET /api.php/app/search/index?wd=&page=1&limit=10 → data 数组
+    ///（vod_id/vod_name/vod_year…，vod_id 可能是数字）。
+    private static func appSearch(title: String) async throws -> [SearchHit] {
+        let top = try await appGET(
+            path: "/api.php/app/search/index",
+            query: [("wd", title), ("page", "1"), ("limit", "10")])
+        guard let code = appCode(top), code == 1 || code == 200,
+            let items = appDataItems(top)
+        else { throw QualityError.invalidResponse }
+        return items.compactMap { item in
+            guard let id = qualityStringValue(item["vod_id"]),
+                let name = item["vod_name"] as? String, !name.isEmpty
+            else { return nil }
+            return SearchHit(id: id, name: name, year: qualityStringValue(item["vod_year"]))
+        }
+    }
+
+    /// GET /api.php/app/vod/get_detail?vod_id= → data[0].vod_play_from /
+    /// vod_play_url，`$$$` 分组，与网页端同格式。
+    private static func appDetail(vodId: String) async throws -> ([String], [String]) {
+        let top = try await appGET(
+            path: "/api.php/app/vod/get_detail",
+            query: [("vod_id", vodId)])
+        guard let code = appCode(top), code == 1 || code == 200,
+            let first = appDataItems(top)?.first,
+            let from = first["vod_play_from"] as? String,
+            let playURL = first["vod_play_url"] as? String
+        else { throw QualityError.invalidResponse }
+        return (
+            from.components(separatedBy: "$$$"),
+            playURL.components(separatedBy: "$$$")
+        )
+    }
+
+    /// GET /api.php/app/decode/url/?url=<token>&vodFrom=CO4K&_t=<毫秒戳>
+    ///（路径尾斜杠照 App 原样）→ code=1 且 data 是 http 直链才返回；
+    /// code=0 Not Found（上游无源）回抛，入口转 nil 落回其他线。
+    private static func appDecode(token: String) async throws -> String {
+        let top = try await appGET(
+            path: "/api.php/app/decode/url/",
+            query: [
+                ("url", token),
+                ("vodFrom", co4kSourceName),
+                ("_t", String(Int(Date().timeIntervalSince1970 * 1000))),
+            ])
+        guard appCode(top) == 1,
+            let playURL = top["data"] as? String,
+            playURL.hasPrefix("http://") || playURL.hasPrefix("https://")
+        else { throw QualityError.notFound }
+        return playURL
+    }
+
+    /// App 接口 GET：带签名头，响应按 mcg821-a 序号 AES-128-GCM
+    /// 解密 JSON（无序号头则尝试明文 JSON）。主域名请求/解密失败时
+    /// 同路径兜底另一域名；拿到合法 JSON（哪怕 code=0）就直接返回，
+    /// 不再兜底重试。
+    private static func appGET(
+        path: String, query: [(String, String)]
+    ) async throws -> [String: Any] {
+        for base in appBases {
+            guard let url = appURL(base: base, path: path, query: query) else { continue }
+            var request = URLRequest(
+                url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            for (field, value) in appHeaders() {
+                request.setValue(value, forHTTPHeaderField: field)
+            }
+            guard let (data, response) = try? await session.data(for: request),
+                let http = response as? HTTPURLResponse,
+                (200..<300).contains(http.statusCode),
+                let top = appDecryptJSON(data: data, response: http)
+            else { continue }
+            return top
+        }
+        throw QualityError.invalidResponse
+    }
+
+    /// 查询串严格百分号编码（token/片名里的 +、/、= 等都编码，
+    /// 避免服务端把 + 解成空格之类的问题）。
+    private static func appURL(
+        base: String, path: String, query: [(String, String)]
+    ) -> URL? {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encoded = query.map { pair in
+            let key = pair.0.addingPercentEncoding(withAllowedCharacters: allowed) ?? pair.0
+            let value = pair.1.addingPercentEncoding(withAllowedCharacters: allowed) ?? pair.1
+            return "\(key)=\(value)"
+        }.joined(separator: "&")
+        return URL(string: base + path + "?" + encoded)
+    }
+
+    /// App 签名头（每请求现生成）：nonce = SHA256(随机 UUID) hex
+    /// 前 8 大写 + 8 位随机数字；sign = SHA256("finger=…&id=…&
+    /// nonce=…&sk=…&time=…&v=8") 大写 hex。device-id/brand/model
+    /// 填随机/unknown 即可（实测无设备校验），不登录不带 token。
+    private static func appHeaders() -> [(String, String)] {
+        let timeMs = Int(Date().timeIntervalSince1970 * 1000)
+        let deviceID = UUID().uuidString.lowercased()
+        let nonceHead = SHA256.hash(data: Data(deviceID.utf8))
+            .prefix(4).map { String(format: "%02X", $0) }.joined()
+        let nonceTail = (0..<8).map { _ in String(Int.random(in: 0...9)) }.joined()
+        let nonce = nonceHead + nonceTail
+        let plain =
+            "finger=\(appFinger)&id=\(appID)&nonce=\(nonce)&sk=\(appSK)"
+            + "&time=\(timeMs)&v=\(appVersionCode)"
+        let sign = SHA256.hash(data: Data(plain.utf8))
+            .map { String(format: "%02X", $0) }.joined()
+        return [
+            ("x-aid", appID),
+            ("x-ave", appVersionCode),
+            ("x-time", String(timeMs)),
+            ("x-nonc", nonce),
+            ("x-sign", sign),
+            ("x-device-id", deviceID),
+            ("x-device-brand", "unknown"),
+            ("x-device-model", "unknown"),
+            ("x-update-id", "embedded"),
+            ("x-avn", appVersionName),
+            ("Accept", "application/json"),
+            ("User-Agent", "okhttp/4.12.0"),
+        ]
+    }
+
+    /// 响应解密：头 mcg821-a 是密钥序号（0..29，服务端随机选），
+    /// body 前 12 字节 IV、尾 16 字节 GCM tag、中间密文，明文 JSON；
+    /// 无序号头则尝试明文 JSON。失败回 nil（调用方兜底另一域名）。
+    private static func appDecryptJSON(
+        data: Data, response: HTTPURLResponse
+    ) -> [String: Any]? {
+        let plain: Data
+        if let indexText = response.value(forHTTPHeaderField: "mcg821-a") {
+            guard let index = Int(indexText.trimmingCharacters(in: .whitespaces)),
+                let key = appKey(index: index),
+                data.count > 12 + 16,
+                let nonce = try? AES.GCM.Nonce(data: data.prefix(12)),
+                let box = try? AES.GCM.SealedBox(
+                    nonce: nonce,
+                    ciphertext: data.dropFirst(12).dropLast(16),
+                    tag: data.suffix(16)),
+                let opened = try? AES.GCM.open(box, using: key)
+            else { return nil }
+            plain = opened
+        } else {
+            plain = data
+        }
+        return (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any]
+    }
+
+    /// JSON code 可能是数字也可能是字符串，统一转 Int。
+    private static func appCode(_ top: [String: Any]) -> Int? {
+        if let number = top["code"] as? NSNumber { return number.intValue }
+        if let text = top["code"] as? String { return Int(text) }
+        return nil
+    }
+
+    /// data 可能是数组（搜索/详情实测形态），也兜底单字典形态。
+    private static func appDataItems(_ top: [String: Any]) -> [[String: Any]]? {
+        if let items = top["data"] as? [[String: Any]] { return items }
+        if let item = top["data"] as? [String: Any] { return [item] }
+        return nil
     }
 
     /// GET /api.php/web/search/index?wd=&page=&limit= → {code:200, data:[...]}。
