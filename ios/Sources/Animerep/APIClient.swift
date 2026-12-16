@@ -235,9 +235,12 @@ final class APIClient: ObservableObject {
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            AppLog.log("接口网络失败 \(method) \(path)：\(error.localizedDescription)")
             throw APIError.network(error)
         }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            AppLog.log("接口失败 \(method) \(path) HTTP \(status) 响应 \(data.count) 字节")
             throw APIError.invalidResponse
         }
         let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -264,6 +267,8 @@ final class APIClient: ObservableObject {
         do {
             envelope = try JSONDecoder().decode(GEnvelope<T>.self, from: data)
         } catch {
+            // 只记接口、解码错误和字段类型摘要，不记字段值（防 token 等凭证进日志）。
+            AppLog.log("接口解码失败 \(method) \(path)：\(error)；\(Self.shapeSummary(text))")
             throw APIError.invalidResponse
         }
         if envelope.code != 20000 {
@@ -275,6 +280,35 @@ final class APIClient: ObservableObject {
             throw APIError.server(code: envelope.code, message: message)
         }
         return envelope
+    }
+
+    /// 响应形态摘要：信封 code + data 各字段的类型名（数字区分整数/小数），不含字段值。
+    /// 字段类型变化（如 gold 从整数变 9.5）靠这个在日志里一眼定位。
+    private static func shapeSummary(_ text: String) -> String {
+        guard let data = text.data(using: .utf8),
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return "响应非 JSON，\(text.count) 字符" }
+        var parts = ["code=\(json["code"] ?? "无")"]
+        func typeName(_ value: Any) -> String {
+            switch value {
+            case is NSNull: return "null"
+            case let n as NSNumber:
+                return n.doubleValue == Double(n.int64Value) ? "Int" : "Double"
+            case is String: return "String"
+            case is [Any]: return "Array"
+            case is [String: Any]: return "Dict"
+            default: return "Other"
+            }
+        }
+        if let dict = json["data"] as? [String: Any] {
+            let fields = dict.keys.sorted().map { "\($0):\(typeName(dict[$0]!))" }
+            parts.append("data{\(fields.joined(separator: ","))}")
+        } else if let arr = json["data"] as? [Any] {
+            parts.append("data[\(arr.count)]")
+        } else {
+            parts.append("data:\(typeName(json["data"] ?? NSNull()))")
+        }
+        return parts.joined(separator: " ")
     }
 
     private func encryptedJSON(_ object: [String: Any]) throws -> String {

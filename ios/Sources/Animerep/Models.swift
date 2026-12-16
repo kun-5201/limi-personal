@@ -28,7 +28,7 @@ struct Video: Decodable, Identifiable, Hashable {
     let hits: Int?
     let updated_at: String?
     let ischarge: Int?
-    let gold: Int?
+    let gold: Double?
 }
 
 struct VideoListData: Decodable {
@@ -45,7 +45,7 @@ struct Banner: Decodable, Identifiable {
     let vname: String
     let continu: String?
     let content: String?
-    let gold: Int?
+    let gold: Double?
 }
 
 struct Channel: Decodable, Identifiable {
@@ -84,9 +84,9 @@ struct VideoDetail: Decodable {
     let actor: String?
     let director: String?
     let hits: Int?
-    let stars: Int?
+    let stars: Double?
     let ischarge: Int?
-    let gold: Int?
+    let gold: Double?
     let danmu_count: Int?
     let parts: [PlayGroup]?
     let iscollect: Int?
@@ -253,7 +253,7 @@ struct UserInfo: Decodable {
     let phone: String?
     let avatar: String?
     let picture: String?
-    let gold: Int?
+    let gold: Double?
     let vip: Int?
 
     var displayName: String {
