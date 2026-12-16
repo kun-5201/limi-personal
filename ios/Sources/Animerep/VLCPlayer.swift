@@ -75,6 +75,10 @@ final class VLCPlayer: NSObject, ObservableObject {
     /// 而不是 .error，不记这个就永远报不出失败，换线也触发不了。
     private var hasPlayedCurrentMedia = false
     private var lastLoadDate = Date.distantPast
+    /// 用户已离开详情页主动停播：停播引发的 .stopped/.error 状态不报失败
+    /// （否则上层自动换线/降清晰度又把播放拉起来，返回后声音还在），
+    /// 迟到的 .playing 也直接再停。下一次 load 清掉。
+    private var isStoppedByUser = false
 
     override init() {
         super.init()
@@ -116,6 +120,7 @@ final class VLCPlayer: NSObject, ObservableObject {
     }
 
     func load(url: URL, startTime: Double = 0) {
+        isStoppedByUser = false
         errorMessage = nil
         progress.reset()
         hasPlayedCurrentMedia = false
@@ -137,6 +142,7 @@ final class VLCPlayer: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 15_000_000_000)
             await MainActor.run { [weak self] in
                 guard let self, self.lastLoadDate == loadDate,
+                      !self.isStoppedByUser,
                       !self.hasPlayedCurrentMedia, self.errorMessage == nil,
                       self.isBuffering
                 else { return }
@@ -146,6 +152,21 @@ final class VLCPlayer: NSObject, ObservableObject {
     }
 
     func pause() { mediaPlayer.pause() }
+
+    /// 真正停播并释放媒体（离开详情页时调）。不能只 pause()：
+    /// libvlc 的 pause 是切换语义，缓冲/打开中调它停不干净，
+    /// 媒体就绪后照样出声——用户报“返回后还在播放”就是这个。
+    func stopPlayback() {
+        isStoppedByUser = true
+        mediaPlayer.stop()
+        mediaPlayer.media = nil
+        pendingSeek = nil
+        hasPlayedCurrentMedia = false
+        lastLoadDate = Date()
+        if isPlaying { isPlaying = false }
+        isBuffering = false
+        if errorMessage != nil { errorMessage = nil }
+    }
 
     func play() {
         mediaPlayer.play()
@@ -347,6 +368,11 @@ extension VLCPlayer: VLCMediaPlayerDelegate {
     private func handleStateChange() {
         switch mediaPlayer.state {
         case .playing:
+            // 已离开详情页停播，迟到的起播直接再停，不出声。
+            if isStoppedByUser {
+                mediaPlayer.stop()
+                return
+            }
             // 在后台才起播成功（进后台时还在缓冲）：立刻停住，不在后台出声。
             if UIApplication.shared.applicationState == .background {
                 mediaPlayer.pause()
@@ -375,7 +401,7 @@ extension VLCPlayer: VLCMediaPlayerDelegate {
             // 从没进过播放就停了（拉不到流的典型表现）：对外报失败，
             // 否则上层以为只是停了，换线/报错都触发不了。
             // load 后 1 秒内的停不算（切源瞬间的状态抖动）。
-            if !hasPlayedCurrentMedia, errorMessage == nil,
+            if !isStoppedByUser, !hasPlayedCurrentMedia, errorMessage == nil,
                 Date().timeIntervalSince(lastLoadDate) > 1
             {
                 errorMessage = "视频加载失败"
@@ -387,7 +413,7 @@ extension VLCPlayer: VLCMediaPlayerDelegate {
         case .error:
             if isPlaying { isPlaying = false }
             isBuffering = false
-            if errorMessage == nil {
+            if !isStoppedByUser, errorMessage == nil {
                 errorMessage = "视频加载失败"
             }
         @unknown default:

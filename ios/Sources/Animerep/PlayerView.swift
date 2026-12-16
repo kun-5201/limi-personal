@@ -44,6 +44,10 @@ final class PlayerSession: ObservableObject {
 
     private var reportTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
+    /// 已离开详情页停播：异步解析/换线回来时靠它和世代号丢弃结果，
+    /// 不在用户已经离开后又起播（返回后声音还在）。重新点播清掉。
+    private var isStopped = false
+    private var sessionGeneration = 0
 
     init(video: Video) {
         self.video = video
@@ -302,10 +306,14 @@ final class PlayerSession: ObservableObject {
 
     func loadPart(_ part: String) async {
         guard let group else { return }
+        isStopped = false
+        sessionGeneration += 1
+        let generation = sessionGeneration
         // 切集前把旧集进度上报一次（30 秒定时 + 退出上报之外，切集也落一条）。
         // 直连模式不上报服务端历史（见 reportProgress）。
         if !isDirectMode, !resolved.isEmpty {
             await reportProgress(final: false)
+            guard generation == sessionGeneration, !isStopped else { return }
         }
         // 起播位置只消费一次：历史续播的第一集从该时间点起播，
         // 之后切集 / 重试 / 换画质都从头或从当前进度走。
@@ -340,7 +348,10 @@ final class PlayerSession: ObservableObject {
                     directLabel = cached.sourceCN
                 }
                 if directURL == nil, let resolver = juziEpisodeResolver {
-                    if let resolved = await resolver(part, juziFailedSources) {
+                    let resolvedLine = await resolver(part, juziFailedSources)
+                    // 解析期间用户已离开详情页：丢弃结果，不起播。
+                    guard generation == sessionGeneration, !isStopped else { return }
+                    if let resolved = resolvedLine {
                         directURL = resolved.url
                         directSource = resolved.source
                         directLabel = resolved.sourceCN
@@ -386,10 +397,12 @@ final class PlayerSession: ObservableObject {
                 return
             }
             let sources = try await api.playSource(vid: video.id, play: group.play, part: part)
+            guard generation == sessionGeneration, !isStopped else { return }
             guard let source = sources.first else {
                 throw APIError.server(code: 400404, message: "查询无果")
             }
             let urls = try await PlayResolver.resolve(source: source)
+            guard generation == sessionGeneration, !isStopped else { return }
             guard let first = urls.first else {
                 throw APIError.server(code: 400404, message: "未找到播放地址")
             }
@@ -475,6 +488,8 @@ final class PlayerSession: ObservableObject {
     /// 直连模式没有多清晰度：当前线路记失败，带着已试线路集合重新解析
     /// 下一条换线；全部线路试完才留“没有可播的线路”报错。
     private func handlePlaybackError() {
+        // 已离开详情页：不再自动换线/降清晰度把播放拉起来。
+        guard !isStopped else { return }
         // 直连模式：有解析器就换线，没解析器（CMS 路）也进
         // retryDirectLine，由它直接报“没有可播的线路”，不静默。
         if isDirectMode {
@@ -498,7 +513,7 @@ final class PlayerSession: ObservableObject {
     /// 切集了就丢弃旧集的结果，不盖掉新集、不报错到新集上。
     /// 没有可换的线路（CMS 路，或失败线路名未知）：直接报错，不静默 return。
     private func retryDirectLine() async {
-        guard isDirectMode else { return }
+        guard isDirectMode, !isStopped else { return }
         let part = currentPart
         let generation = loadGeneration
         if let resolver = juziEpisodeResolver, let failed = juziCurrentSource,
@@ -676,8 +691,16 @@ final class PlayerSession: ObservableObject {
         ))
     }
 
-    /// 停播：离开详情页/关掉下载播放时调——暂停 + 最后上报一次进度。
+    /// 停播：离开详情页/关掉下载播放时调——真正停播释放 + 最后上报一次进度。
+    /// 只 pause 不够（libvlc pause 是切换语义，缓冲中停不干净，返回后
+    /// 声音还在）；世代号 +1 让在途的异步解析/换线回来时丢弃结果，
+    /// 不在用户离开后又起播。全屏进出不走这里（同一页面状态），不断播。
     func stop() {
+        isStopped = true
+        sessionGeneration += 1
+        loadGeneration += 1
+        qualityOptionsTask?.cancel()
+        qualityOptionsTask = nil
         // 直连：退出时把最后进度落进本机历史（定时器 30 秒一记，
         // 刚播几秒就退出的话，退出这一记才有时间点）。
         if isDirectMode {
@@ -686,7 +709,8 @@ final class PlayerSession: ObservableObject {
         }
         Task { await reportProgress(final: true) }
         stopProgressReporting()
-        player.pause()
+        player.stopPlayback()
+        isResolving = false
     }
 
 }
