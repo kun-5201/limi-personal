@@ -50,28 +50,29 @@ enum QualityError: Error {
 /// 梯子会被一条 rung 卡住不落回。现在用 continuation 竞速，
 /// 先到者胜，超时立刻返回并取消 operation（它若不响应取消，
 /// 只在后台自生自灭，不再挡梯子）。
-func withTimeout<T>(_ seconds: Double, _ operation: @escaping () async throws -> T) async -> T? {
-    final class Box: @unchecked Sendable {
-        let lock = NSLock()
-        var continuation: CheckedContinuation<T?, Never>?
-        var finished = false
-        var operationTask: Task<Void, Never>?
-        var timerTask: Task<Void, Never>?
-        func finish(_ value: T?) {
-            lock.lock()
-            guard !finished else { lock.unlock(); return }
-            finished = true
-            let cont = continuation
-            continuation = nil
-            let op = operationTask
-            let timer = timerTask
-            lock.unlock()
-            op?.cancel()
-            timer?.cancel()
-            cont?.resume(returning: value)
-        }
+private final class TimeoutBox<T>: @unchecked Sendable {
+    let lock = NSLock()
+    var continuation: CheckedContinuation<T?, Never>?
+    var finished = false
+    var operationTask: Task<Void, Never>?
+    var timerTask: Task<Void, Never>?
+    func finish(_ value: T?) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        let op = operationTask
+        let timer = timerTask
+        lock.unlock()
+        op?.cancel()
+        timer?.cancel()
+        cont?.resume(returning: value)
     }
-    let box = Box()
+}
+
+func withTimeout<T>(_ seconds: Double, _ operation: @escaping () async throws -> T) async -> T? {
+    let box = TimeoutBox<T>()
     return await withCheckedContinuation { continuation in
         box.lock.lock()
         box.continuation = continuation
