@@ -170,6 +170,28 @@ enum TitleMatch {
         if let first = exact.first { return first }
         return candidates.first { normalized(name($0)).hasPrefix(target) }
     }
+
+    /// 同名候选按优先顺序全列（同年最前）：调用方逐条看详情，
+    /// 第一条没有可用组时还能试下一条，不被第一条堵死。
+    static func ordered<T>(
+        _ items: [T], name: (T) -> String, year: (T) -> String?,
+        title: String, videoYear: String?,
+        allowCam: Bool = false,
+        remarks: (T) -> String? = { _ in nil }
+    ) -> [T] {
+        let target = normalized(title)
+        guard !target.isEmpty else { return [] }
+        let candidates = items.filter {
+            !isExcluded(name($0))
+                && (allowCam || (!CamFilter.isCam(name($0)) && !CamFilter.isCam(remarks($0) ?? "")))
+        }
+        var exact = candidates.filter { normalized(name($0)) == target }
+        if let y = videoYear, !y.isEmpty {
+            exact.sort { (year($0) == y) && (year($1) != y) }
+        }
+        if !exact.isEmpty { return exact }
+        return candidates.filter { normalized(name($0)).hasPrefix(target) }
+    }
 }
 
 /// 小工具：JSON 里的值可能是数字也可能是字符串，都转成字符串。
@@ -265,30 +287,52 @@ enum LxyySource {
         else { return nil }
         return await withTimeout(20) {
             let hits = try await search(title: title)
-            guard let hit = TitleMatch.pick(
+            // 同名多条时逐条看详情，取第一条有 bilibili/qq/youku 组的
+            //（2026-12-18 实测《王牌对王牌第九季》第一条只有爱奇艺组、
+            // 第二条有 QQ 组 3840×2160，只取第一条就够不着 4K）。
+            let ordered = TitleMatch.ordered(
                 hits, name: \.name, year: \.year, title: title, videoYear: year,
                 allowCam: allowCam)
-            else { throw QualityError.notFound }
-            let groups = try await detail(id: hit.id)
+            guard !ordered.isEmpty else { throw QualityError.notFound }
+            var groups: [String: [Episode]] = [:]
             var platformURLs: [String] = []
-            for group in ["bilibili", "qq", "youku", "qiyi"] {
-                if let ep = episode(groups[group], partIndex: partIndex) {
-                    platformURLs.append(ep.url)
+            for hit in ordered.prefix(3) {
+                let detailGroups = try await detail(id: hit.id)
+                var urls: [String] = []
+                for group in ["bilibili", "qq", "youku", "qiyi"] {
+                    if let ep = episode(detailGroups[group], partIndex: partIndex) {
+                        urls.append(ep.url)
+                    }
+                }
+                if groups.isEmpty {
+                    groups = detailGroups
+                    platformURLs = urls
+                }
+                let hasParseGroup = ["bilibili", "qq", "youku"].contains {
+                    episode(detailGroups[$0], partIndex: partIndex) != nil
+                }
+                if hasParseGroup {
+                    groups = detailGroups
+                    platformURLs = urls
+                    break
                 }
             }
-            // Bilibili（4096×1716 DASH）优先，其次无名4K QQ
-            //（3840×1610 HEVC，真 4K）、QQ、优酷。
+            // QQ 无名4K（3840×1610 HEVC）先试：2026-12-18 实测 B站 route
+            // 上游挂了，每次等约 16 秒回 Cloudflare 502，串行排在前面
+            // 把总耗时拖到 12–18 秒、赶不上竞速预算，4K 就这么没了。
+            // B站 route 保留但封顶 5 秒，QQ/优酷封顶 8 秒。
             // 爱奇艺没有对应的 json 路由，地址留给麒麟 rung。
-            for (group, route) in [
-                ("bilibili", "official_musbpyqz"),
-                ("qq", "official_mx0bc9vn"),
-                ("qq", "official_musbpyqz"),
-                ("youku", "official_mxc8lzvc"),
+            for (group, route, cap) in [
+                ("qq", "official_mx0bc9vn", 8.0),
+                ("qq", "official_musbpyqz", 8.0),
+                ("bilibili", "official_musbpyqz", 5.0),
+                ("youku", "official_mxc8lzvc", 8.0),
             ] {
                 guard let ep = episode(groups[group], partIndex: partIndex) else { continue }
-                if let url = try? await parseEpisode(ep, route: route) {
+                if let url = await withTimeout(cap, { try await parseEpisode(ep, route: route) }) {
                     return LxyyAttempt(playbackURL: url, platformURLs: platformURLs)
                 }
+                ladderLog("lxyy route \(group) nil")
             }
             // 解析全失败：平台地址留给麒麟 rung，播放地址空着。
             guard !platformURLs.isEmpty else { throw QualityError.notFound }
@@ -1026,7 +1070,8 @@ struct RankedCandidate {
 /// 到已知能播的 CMS 直链前最坏等两分多钟，黑屏转圈就是这么来的。
 func raceCandidates(
     deadline: Double,
-    jobs: [(rank: Int, name: String, operation: () async -> RankedCandidate?)]
+    jobs: [(rank: Int, name: String, operation: () async -> RankedCandidate?)],
+    onLate: ((JuziResolved) -> Void)? = nil
 ) async -> JuziResolved? {
     guard !jobs.isEmpty else { return nil }
     final class Box: @unchecked Sendable {
@@ -1037,6 +1082,7 @@ func raceCandidates(
         var best: RankedCandidate?
         var tasks: [Task<Void, Never>] = []
         var timerTask: Task<Void, Never>?
+        var onLate: ((JuziResolved) -> Void)?
         func finishLocked() -> (CheckedContinuation<JuziResolved?, Never>?, JuziResolved?,
                                   [Task<Void, Never>], Task<Void, Never>?)? {
             guard !finished else { return nil }
@@ -1047,6 +1093,15 @@ func raceCandidates(
         }
         func complete(jobRank: Int, result: RankedCandidate?) {
             lock.lock()
+            if finished {
+                // 竞速已返回（先播直链/低档），慢 rung 后解析出的候选
+                // 交给 onLate 进画质面板/自动升档，不再取消丢弃——
+                // 旧版到期取消任务，预算外 4K 永远进不了面板。
+                let late = onLate
+                lock.unlock()
+                if let result { late?(result.candidate) }
+                return
+            }
             if let idx = pendingRanks.firstIndex(of: jobRank) {
                 pendingRanks.remove(at: idx)
             }
@@ -1056,16 +1111,21 @@ func raceCandidates(
             var payload: (CheckedContinuation<JuziResolved?, Never>?, JuziResolved?,
                           [Task<Void, Never>], Task<Void, Never>?)?
             if let best {
-                // 还在跑的都不比已拿到的高（或全跑完了）：不等了。
-                if pendingRanks.isEmpty || best.rank <= (pendingRanks.min() ?? Int.max) {
+                // 已拿到 4K 档就立刻返回：还在跑的更高 rank 同样是 4K 档，
+                // 等它只是白等满预算（ZJ4K 1.8 秒就好、洛雪慢时旧版等满 7 秒）。
+                // 还在跑的都不比已拿到的高（或全跑完了）也不等。
+                if best.candidate.sourceCN == "4K"
+                    || pendingRanks.isEmpty
+                    || best.rank <= (pendingRanks.min() ?? Int.max) {
                     payload = finishLocked()
                 }
             } else if pendingRanks.isEmpty {
                 payload = finishLocked()
             }
+            let keepRunning = onLate != nil
             lock.unlock()
             if let payload {
-                payload.2.forEach { $0.cancel() }
+                if !keepRunning { payload.2.forEach { $0.cancel() } }
                 payload.3?.cancel()
                 payload.0?.resume(returning: payload.1)
             }
@@ -1073,14 +1133,16 @@ func raceCandidates(
         func expire() {
             lock.lock()
             let payload = finishLocked()
+            let keepRunning = onLate != nil
             lock.unlock()
             if let payload {
-                payload.2.forEach { $0.cancel() }
+                if !keepRunning { payload.2.forEach { $0.cancel() } }
                 payload.0?.resume(returning: payload.1)
             }
         }
     }
     let box = Box()
+    box.onLate = onLate
     box.pendingRanks = jobs.map(\.rank)
     let started = Date()
     return await withCheckedContinuation { continuation in
@@ -1112,7 +1174,7 @@ func raceCandidates(
         let alreadyFinished = box.finished
         box.lock.unlock()
         if alreadyFinished {
-            tasks.forEach { $0.cancel() }
+            if onLate == nil { tasks.forEach { $0.cancel() } }
             timer.cancel()
         }
     }
@@ -1122,7 +1184,8 @@ func raceCandidates(
 /// 到期用已收集到的，不等最慢那条。
 func collectCandidates(
     deadline: Double,
-    jobs: [() async -> JuziResolved?]
+    jobs: [() async -> JuziResolved?],
+    onFound: ((JuziResolved) -> Void)? = nil
 ) async -> [JuziResolved] {
     guard !jobs.isEmpty else { return [] }
     final class Box: @unchecked Sendable {
@@ -1130,6 +1193,7 @@ func collectCandidates(
         var continuation: CheckedContinuation<[JuziResolved], Never>?
         var finished = false
         var pending = 0
+        var onFound: ((JuziResolved) -> Void)?
         var found: [JuziResolved] = []
         var tasks: [Task<Void, Never>] = []
         var timerTask: Task<Void, Never>?
@@ -1146,6 +1210,10 @@ func collectCandidates(
             lock.lock()
             pending -= 1
             if let result { found.append(result) }
+            let notify = onFound
+            lock.unlock()
+            if let result { notify?(result) }
+            lock.lock()
             let payload = pending <= 0 ? finishLocked() : nil
             lock.unlock()
             if let payload {
@@ -1165,6 +1233,7 @@ func collectCandidates(
         }
     }
     let box = Box()
+    box.onFound = onFound
     box.pending = jobs.count
     return await withCheckedContinuation { continuation in
         box.lock.lock()
@@ -1324,7 +1393,8 @@ enum QualityLadder {
     static func nextCMSCandidate(
         title: String, year: String?, partIndex: Int,
         directEpisodes: [LibreTVEpisode], currentSourceID: String?,
-        excluding: Set<String>, allowCam: Bool = false
+        excluding: Set<String>, allowCam: Bool = false,
+        onLateCandidate: ((JuziResolved) -> Void)? = nil
     ) async -> JuziResolved? {
         let direct: JuziResolved? = {
             guard !excluding.contains(cmsDirectID), partIndex < directEpisodes.count,
@@ -1342,7 +1412,7 @@ enum QualityLadder {
             let jobs = highQualityJobs(
                 title: title, year: year, partIndex: partIndex,
                 excluding: excluding, allowCam: allowCam, allowSliderPrompt: false)
-            if let winner = await raceCandidates(deadline: budget, jobs: jobs) {
+            if let winner = await raceCandidates(deadline: budget, jobs: jobs, onLate: onLateCandidate) {
                 ladderLog("winner \(winner.source) host=\(ladderHost(winner.url))")
                 return winner
             }
@@ -1379,7 +1449,7 @@ enum QualityLadder {
                         url: url, source: kankanyaID, sourceCN: "1080P", is4K: false))
             }))
         }
-        if let winner = await raceCandidates(deadline: 15, jobs: jobs) {
+        if let winner = await raceCandidates(deadline: 15, jobs: jobs, onLate: onLateCandidate) {
             ladderLog("winner \(winner.source) host=\(ladderHost(winner.url))")
             return winner
         }
@@ -1426,14 +1496,16 @@ enum QualityLadder {
         return winner
     }
 
-    /// 画质面板用：并行解析全部 rung（总预算 20 秒，到期用已拿到的），
+    /// 画质面板用：并行解析全部 rung（总预算 40 秒后台跑、逐档 onFound 发布，
+    /// 到期用已拿到的；慢线 CO4K/好好看常要 12–20 秒，20 秒封顶会把 4K 截掉），
     /// 返回每档实际能拿到的候选（按梯子顺序排，同画质只留第一个）。
     /// 枪版不进这里（allowCam=false）；播失败的 rung（excluding 里）
     /// 也不列。1080P 档一位都没有时才试 937/麒麟/看看鸭兜底。
     static func allCandidates(
         title: String, year: String?, partIndex: Int,
         directEpisodes: [LibreTVEpisode], currentSourceID: String?,
-        excluding: Set<String>
+        excluding: Set<String>,
+        onFound: ((JuziResolved) -> Void)? = nil
     ) async -> [JuziResolved] {
         let directIsCam = CamFilter.isCam(title)
             || (partIndex < directEpisodes.count
@@ -1455,7 +1527,7 @@ enum QualityLadder {
                 return JuziResolved(url: url, source: rung, sourceCN: "1080P", is4K: false)
             }
         }
-        var ordered = await collectCandidates(deadline: 20, jobs: jobs)
+        var ordered = await collectCandidates(deadline: 40, jobs: jobs, onFound: onFound)
         if !excluding.contains(cmsDirectID), !directIsCam, partIndex < directEpisodes.count {
             ordered.append(JuziResolved(
                 url: directEpisodes[partIndex].url,
@@ -1503,7 +1575,7 @@ enum QualityLadder {
                         url: url, source: kankanyaID, sourceCN: "1080P", is4K: false)
                 }
             }
-            let fallback = await collectCandidates(deadline: 12, jobs: fallbackJobs)
+            let fallback = await collectCandidates(deadline: 12, jobs: fallbackJobs, onFound: onFound)
                 .sorted { rank(of: $0.source) < rank(of: $1.source) }
             if let first = fallback.first {
                 deduped.append(first)

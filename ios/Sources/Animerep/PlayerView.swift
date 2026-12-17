@@ -135,15 +135,21 @@ final class PlayerSession: ObservableObject {
         qualityOptionsTask?.cancel()
         qualityOptionsTask = nil
         qualityOptionsLoadedForPart = nil
+        manualQualitySwitchPart = nil
         onlyCamAvailable = false
         directQualityOptions = []
         let currentSourceID = video.source?.id
-        juziEpisodeResolver = { partName, excluding in
+        juziEpisodeResolver = { [weak self] partName, excluding in
             let partIndex = episodes.firstIndex(where: { $0.name == partName }) ?? 0
             return await QualityLadder.nextCMSCandidate(
                 title: title, year: year, partIndex: partIndex,
                 directEpisodes: episodes, currentSourceID: currentSourceID,
-                excluding: excluding)
+                excluding: excluding,
+                onLateCandidate: { candidate in
+                    Task { @MainActor [weak self] in
+                        await self?.handleLateCandidate(candidate, part: partName)
+                    }
+                })
         }
         await loadPart(part)
     }
@@ -200,6 +206,8 @@ final class PlayerSession: ObservableObject {
     /// 已取过画质选项的（标题|集名）：切集才重新取；同一集不再重复解析。
     private var qualityOptionsLoadedForPart: String?
     private var qualityOptionsTask: Task<Void, Never>?
+    /// 用户手动切过画质的集：迟到 4K 只进面板、不再自动升档抢方向盘。
+    private var manualQualitySwitchPart: String?
 
     /// 刷新当前集的画质选项（后台并行解析各 rung，逐档发布；普通档一位
     /// 都没有时再探查枪版）。起播后、切集后、打开画质面板时调；同一集
@@ -216,7 +224,16 @@ final class PlayerSession: ObservableObject {
             let candidates = await QualityLadder.allCandidates(
                 title: ladderTitle, year: ladderYear, partIndex: partIndex,
                 directEpisodes: ladderEpisodes, currentSourceID: ladderSourceID,
-                excluding: juziFailedSources)
+                excluding: juziFailedSources,
+                onFound: { [weak self] item in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.ladderTitle + "|" + self.currentPart == key
+                        else { return }
+                        self.mergeQualityOption(DirectQualityOption(
+                            id: item.source, label: item.sourceCN,
+                            url: item.url, isCam: false))
+                    }
+                })
             if Task.isCancelled { return }
             var options = candidates.map { item in
                 DirectQualityOption(
@@ -246,7 +263,7 @@ final class PlayerSession: ObservableObject {
             await MainActor.run {
                 // 切集了：旧集的结果不盖新集。
                 guard self.ladderTitle + "|" + self.currentPart == key else { return }
-                self.directQualityOptions = options
+                for option in options { self.mergeQualityOption(option) }
                 self.onlyCamAvailable = camFound != nil
                 if let camFound {
                     self.directQualityOptions = [camFound]
@@ -264,11 +281,50 @@ final class PlayerSession: ObservableObject {
         await task.value
     }
 
+    /// 竞速预算外迟到的候选（慢线 4K 常见）：进画质面板；
+    /// 当前播的档比它低、用户没手动切过画质时自动升档（保进度）。
+    /// 旧版竞速到期直接取消慢 rung，4K 解析出来也被丢掉，面板里没有、
+    /// 也不会自动切，用户看到的就是“4K 路线都没了”。
+    func handleLateCandidate(_ candidate: JuziResolved, part: String) async {
+        guard isQualityLadderMode, !isStopped, currentPart == part,
+              !juziFailedSources.contains(candidate.source) else { return }
+        ladderLog("late candidate \(candidate.source) label=\(candidate.sourceCN)")
+        mergeQualityOption(DirectQualityOption(
+            id: candidate.source, label: candidate.sourceCN,
+            url: candidate.url, isCam: false))
+        let currentRank = juziCurrentSource.map { QualityLadder.rank(of: $0) } ?? 6
+        guard candidate.sourceCN == "4K",
+              QualityLadder.rank(of: candidate.source) < currentRank,
+              manualQualitySwitchPart != part,
+              juziCurrentSource != candidate.source
+        else { return }
+        ladderLog("late auto-upgrade to \(candidate.source)")
+        await switchDirectQuality(DirectQualityOption(
+            id: candidate.source, label: candidate.sourceCN,
+            url: candidate.url, isCam: false), manual: false)
+    }
+
+    /// 面板选项合并：同档只留 rank 最高的，同 rung 更新地址，按 rank 排。
+    func mergeQualityOption(_ option: DirectQualityOption) {
+        var options = directQualityOptions.filter { $0.id != option.id }
+        if let idx = options.firstIndex(where: { $0.label == option.label && !$0.isCam }) {
+            if QualityLadder.rank(of: option.id) < QualityLadder.rank(of: options[idx].id) {
+                options[idx] = option
+            }
+        } else {
+            options.append(option)
+        }
+        directQualityOptions = options.sorted {
+            QualityLadder.rank(of: $0.id) < QualityLadder.rank(of: $1.id)
+        }
+    }
+
     /// 手动切画质（画质面板点按）：换 VLC 地址，尽量保持当前播放位置；
     /// 播不了时走原有换线（失败 rung 记进失败集合，自动试下一 rung）。
-    func switchDirectQuality(_ option: DirectQualityOption) async {
+    func switchDirectQuality(_ option: DirectQualityOption, manual: Bool = true) async {
         guard isQualityLadderMode else { return }
         guard juziCurrentSource != option.id else { return }
+        if manual { manualQualitySwitchPart = currentPart }
         let position = player.currentTime
         juziCurrentSource = option.id
         errorMessage = nil
@@ -334,6 +390,7 @@ final class PlayerSession: ObservableObject {
         failedQualityIds = []
         juziFailedSources = []
         juziCurrentSource = nil
+        manualQualitySwitchPart = nil
         errorMessage = nil
         isResolving = true
         currentPart = part

@@ -91,7 +91,15 @@ enum DduoSource {
             guard let ep = episode(episodes, partIndex: partIndex) else {
                 throw QualityError.notFound
             }
-            return try await decode(token: ep.token)
+            // decode 间歇性回“解码失败”（2026-12-18 实测 7 次里 1 次），
+            // 重试一次，成功率明显好于直接落下一 rung。
+            do {
+                return try await decode(token: ep.token)
+            } catch {
+                ladderLog("zj4k decode retry")
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                return try await decode(token: ep.token)
+            }
         }
     }
 
