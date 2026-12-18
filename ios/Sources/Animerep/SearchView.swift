@@ -1,22 +1,55 @@
 import SwiftUI
 
+/// 整合搜索结果项：动漫（动漫共和国）与影视（CMS/默认路）两路结果
+/// 合并在同一个网格里，点开进各自详情页。
+private enum UnifiedSearchItem: Identifiable {
+    case anime(Video)
+    case film(LibreTVVideo)
+
+    var id: String {
+        switch self {
+        case .anime(let video): return "anime-\(video.id)"
+        case .film(let video): return "film-\(video.source?.id ?? video.provider.rawValue)-\(video.vodId)"
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .anime: return "动漫"
+        case .film: return "影视"
+        }
+    }
+}
+
 struct SearchView: View {
     @StateObject private var api = APIClient.shared
     // v1.0.4：首页搜索框点过来时用的聚焦请求位（AnimerepApp 持有，
     // 首页点搜索框置 true，聚完焦这里清掉）。
     @Binding var focusRequest: Bool
     @FocusState private var isSearchFocused: Bool
-    // 搜索分段（个人版）：0 动漫（原有动漫共和国搜索，不动），
-    // 1 影视（用户自己填的 CMS 源，只搜影视源）。
-    @State private var searchMode = 0
+    // 影视路提供方（与首页分类共用同一选择，界面不显示选择器）。
+    @AppStorage("limi.libretv.provider") private var providerRaw = "cms"
+    private var provider: LibreTVProvider {
+        LibreTVProvider(rawValue: providerRaw) ?? .cms
+    }
+    private var hasFilmSource: Bool {
+        provider == .juzi || LibreTVSource.effectiveBaseURL != nil
+    }
+
     @State private var keyword = ""
-    @State private var results: [Video] = []
-    @State private var total = 0
-    @State private var page = 1
+    @State private var items: [UnifiedSearchItem] = []
     @State private var hasSearched = false
     @State private var isLoading = false
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
+    // 两路各自的分页状态；整合列表按到达顺序追加，先回先显示。
+    @State private var animePage = 1
+    @State private var animeLoaded = 0
+    @State private var animeTotal = 0
+    @State private var filmPage = 1
+    @State private var filmHasMore = false
+    // 搜索代次：新搜索/清空后，旧请求迟到结果直接丢弃。
+    @State private var searchGeneration = 0
     // v1.0.4：原版搜索页两块——热门搜索（/app/video/list 按 hits 排序取前 6，
     // 没有专用接口，名字不写死）+ 本机搜索关键词历史（UserDefaults 存，
     // 去重、最新在前、最多 20 个）。
@@ -40,24 +73,14 @@ struct SearchView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // 搜索分段（个人版）：动漫是原有搜索，影视走用户自己填的源。
-                Picker("搜索", selection: $searchMode) {
-                    Text("动漫").tag(0)
-                    Text("影视").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.top, 8)
-                if searchMode == 1 {
-                    LibreTVSearchView()
-                } else {
-                // 搜索框按原版：深灰圆角长条 + 放大镜，右边红色“搜索”文字按钮
-                //（我们是底部 tab 页，没有上一页可回，不画假返回箭头）。
+                // 整合搜索（v1.0.35）：不再分动漫/影视，一个搜索框两路并行查，
+                // 结果合并在一个网格。搜索框样式照原版：深灰圆角长条 + 放大镜，
+                // 右边红色“搜索”文字按钮。
                 HStack(spacing: 8) {
                     HStack {
                         Image(systemName: "magnifyingglass")
                             .foregroundColor(Color.white.opacity(0.7))
-                        TextField("搜索番名", text: $keyword)
+                        TextField("搜索动漫、电影、电视剧", text: $keyword)
                             .focused($isSearchFocused)
                             .foregroundColor(.white)
                             .textInputAutocapitalization(.never)
@@ -66,9 +89,7 @@ struct SearchView: View {
                         if !keyword.isEmpty {
                             Button {
                                 keyword = ""
-                                results = []
-                                hasSearched = false
-                                total = 0
+                                clearResults()
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundColor(Color.white.opacity(0.7))
@@ -87,12 +108,12 @@ struct SearchView: View {
                 }
                 .padding()
 
-                if isLoading {
+                if isLoading, items.isEmpty {
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let errorMessage {
+                } else if let errorMessage, items.isEmpty {
                     ErrorBanner(message: errorMessage)
-                } else if hasSearched, results.isEmpty {
+                } else if hasSearched, !isLoading, items.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .font(.largeTitle)
@@ -116,33 +137,29 @@ struct SearchView: View {
                 } else {
                     ScrollView {
                         LazyVGrid(columns: columns, spacing: 16) {
-                            ForEach(results) { video in
-                                NavigationLink(value: video) {
-                                    VideoCard(video: video)
-                                }
-                                .buttonStyle(.plain)
-                                .onAppear {
-                                    if video.id == results.last?.id {
-                                        Task { await loadMore() }
+                            ForEach(items) { item in
+                                resultLink(item)
+                                    .onAppear {
+                                        if item.id == items.last?.id {
+                                            Task { await loadMore() }
+                                        }
                                     }
-                                }
                             }
                         }
                         .padding(.horizontal)
-                        if isLoadingMore {
+                        if isLoading || isLoadingMore {
                             ProgressView()
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8)
                         }
-                        if !results.isEmpty {
-                            Text("共 \(total) 条结果")
+                        if !items.isEmpty, !isLoading, !isLoadingMore {
+                            Text("共 \(items.count) 条结果")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .frame(maxWidth: .infinity)
                                 .padding(.bottom, 8)
                         }
                     }
-                }
                 }
             }
             .navigationTitle("搜索")
@@ -165,6 +182,51 @@ struct SearchView: View {
                 if newValue { focusSearchField() }
             }
         }
+    }
+
+    /// 结果卡：动漫/影视各自原卡片，左上角小角标区分（照卡片已有
+    /// 黑胶囊角标样式），点开进各自详情页。
+    @ViewBuilder
+    private func resultLink(_ item: UnifiedSearchItem) -> some View {
+        switch item {
+        case .anime(let video):
+            NavigationLink(value: video) {
+                VideoCard(video: video)
+                    .overlay(alignment: .topLeading) { badge(item.badge) }
+            }
+            .buttonStyle(.plain)
+        case .film(let video):
+            NavigationLink(value: video) {
+                LibreTVVideoCard(video: video)
+                    .overlay(alignment: .topLeading) { badge(item.badge) }
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func badge(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2)
+            .fontWeight(.semibold)
+            .foregroundColor(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Color.black.opacity(0.55), in: Capsule())
+            .padding(6)
+    }
+
+    private func clearResults() {
+        searchGeneration += 1
+        items = []
+        hasSearched = false
+        isLoading = false
+        isLoadingMore = false
+        errorMessage = nil
+        animePage = 1
+        animeLoaded = 0
+        animeTotal = 0
+        filmPage = 1
+        filmHasMore = false
     }
 
     /// 首页搜索框点过来时聚焦输入框：切 tab 后视图刚出现，直接聚焦可能丢，
@@ -309,37 +371,128 @@ struct SearchView: View {
         UserDefaults.standard.removeObject(forKey: searchHistoryKey)
     }
 
+    // MARK: - 整合搜索（v1.0.35）
+
+    /// 一次搜索两路并行：动漫共和国 + 影视源。先回来的一路先显示，
+    /// 后回来的补上；一路失败另一路照常，失败写日志；两路都失败才报错。
     private func search() async {
         let key = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
-        isLoading = true
+        searchGeneration += 1
+        let generation = searchGeneration
+        items = []
         errorMessage = nil
-        page = 1
-        do {
-            let data = try await api.search(key: key, limit: pageSize, page: 1)
-            results = data.items
-            total = data.total
-            hasSearched = true
-            saveSearchKeyword(key)
-        } catch {
-            errorMessage = error.localizedDescription
+        hasSearched = true
+        isLoading = true
+        isLoadingMore = false
+        animePage = 1
+        animeLoaded = 0
+        animeTotal = 0
+        filmPage = 1
+        filmHasMore = false
+        saveSearchKeyword(key)
+        AppLog.log("[search] unified start keyword=\(key)")
+
+        var failures: [String] = []
+        await withTaskGroup(of: String?.self) { group in
+            group.addTask { @MainActor in
+                await self.searchAnime(key: key, page: 1, generation: generation)
+            }
+            group.addTask { @MainActor in
+                await self.searchFilm(key: key, page: 1, generation: generation)
+            }
+            for await failure in group {
+                if let failure { failures.append(failure) }
+            }
         }
+        guard generation == searchGeneration else { return }
         isLoading = false
+        if items.isEmpty, failures.count == 2 {
+            errorMessage = failures.first
+        }
+        AppLog.log("[search] unified done items=\(items.count) failures=\(failures.count)")
     }
 
-    private func loadMore() async {
-        guard !isLoading, !isLoadingMore, results.count < total else { return }
-        isLoadingMore = true
+    /// 动漫路一页：成功把结果追加进整合列表（按 id 去重），
+    /// 返回 nil；失败写日志并返回错误描述。
+    @MainActor
+    private func searchAnime(key: String, page: Int, generation: Int) async -> String? {
         do {
-            let next = page + 1
-            let data = try await api.search(key: keyword, limit: pageSize, page: next)
-            page = next
-            results.append(contentsOf: data.items)
-            total = data.total
+            let data = try await api.search(key: key, limit: pageSize, page: page)
+            guard generation == searchGeneration else { return nil }
+            animePage = page
+            animeTotal = data.total
+            animeLoaded += data.items.count
+            appendItems(data.items.map { .anime($0) })
+            AppLog.log("[search] anime page=\(page) got=\(data.items.count) total=\(data.total)")
+            return nil
         } catch {
-            errorMessage = error.localizedDescription
+            AppLog.log("[search] anime fail page=\(page) error=\(error.localizedDescription)")
+            return error.localizedDescription
         }
-        isLoadingMore = false
+    }
+
+    /// 影视路一页：没配源静默跳过（不算失败）；成功追加，失败写日志。
+    @MainActor
+    private func searchFilm(key: String, page: Int, generation: Int) async -> String? {
+        guard hasFilmSource else {
+            AppLog.log("[search] film skipped no source")
+            return nil
+        }
+        do {
+            let list: [LibreTVVideo]
+            if provider == .juzi {
+                let (_, juziItems) = try await JuziSource.search(keyword: key, page: page)
+                list = juziItems.map { $0.toLibreTVVideo() }
+            } else {
+                list = try await LibreTVSource.search(keyword: key, page: page)
+            }
+            guard generation == searchGeneration else { return nil }
+            filmPage = page
+            // CMS 接口不回总数：某页回空即视为到底。
+            filmHasMore = !list.isEmpty
+            appendItems(list.map { .film($0) })
+            AppLog.log("[search] film page=\(page) got=\(list.count)")
+            return nil
+        } catch {
+            AppLog.log("[search] film fail page=\(page) error=\(error.localizedDescription)")
+            return error.localizedDescription
+        }
+    }
+
+    private func appendItems(_ newItems: [UnifiedSearchItem]) {
+        var seen = Set(items.map(\.id))
+        items.append(contentsOf: newItems.filter { seen.insert($0.id).inserted })
+    }
+
+    /// 滑到底：两路各自还有下一页的并行补一页，追加进同一列表。
+    private func loadMore() async {
+        guard hasSearched, !isLoading, !isLoadingMore else { return }
+        let key = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        let wantAnime = animeLoaded < animeTotal
+        let wantFilm = filmHasMore
+        guard wantAnime || wantFilm else { return }
+        isLoadingMore = true
+        let generation = searchGeneration
+        let nextAnimePage = animePage + 1
+        let nextFilmPage = filmPage + 1
+        await withTaskGroup(of: String?.self) { group in
+            if wantAnime {
+                group.addTask { @MainActor in
+                    await self.searchAnime(key: key, page: nextAnimePage, generation: generation)
+                }
+            }
+            if wantFilm {
+                group.addTask { @MainActor in
+                    await self.searchFilm(key: key, page: nextFilmPage, generation: generation)
+                }
+            }
+            for await _ in group {}
+        }
+        if generation == searchGeneration {
+            isLoadingMore = false
+        }
     }
 }
 
