@@ -19,6 +19,114 @@ enum UnifiedSearchItem: Identifiable {
         case .film: return "影视"
         }
     }
+
+    // MARK: - 去重（v1.0.37，用户定：同名只显示一个，不显示重复的）
+
+    private var rawTitle: String {
+        switch self {
+        case .anime(let video): return video.name
+        case .film(let video): return video.name
+        }
+    }
+
+    /// 归一化标题：大小写/全半角折叠后只留字母数字（含汉字），
+    /// 去掉空格标点。季/部等字保留，不同季不算重复。
+    var normalizedTitle: String {
+        let folded = rawTitle.folding(
+            options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive],
+            locale: nil)
+        return String(folded.filter { $0.isLetter || $0.isNumber })
+    }
+
+    /// 年份取第一个四位数字；拿不到为 nil（不作为区分依据）。
+    var dedupeYear: String? {
+        let raw: String?
+        switch self {
+        case .anime(let video): raw = video.year
+        case .film(let video): raw = video.year
+        }
+        guard let raw else { return nil }
+        var digits = ""
+        for ch in raw {
+            if ch.isNumber {
+                digits.append(ch)
+                if digits.count == 4 { return digits }
+            } else {
+                digits = ""
+            }
+        }
+        return nil
+    }
+
+    /// 类型桶：动漫/电影/电视剧/综艺/韩剧…。动漫路恒为动漫；
+    /// 影视路按 typeName 认，认不出为 nil（不作为区分依据）。
+    /// 同名但类型桶明确不同（如动漫版 vs 真人电视剧）保留两条。
+    var dedupeBucket: String? {
+        switch self {
+        case .anime:
+            return "动漫"
+        case .film(let video):
+            guard let typeName = video.typeName, !typeName.isEmpty else { return nil }
+            if typeName.contains("动漫") || typeName.contains("动画") { return "动漫" }
+            if typeName.contains("综艺") { return "综艺" }
+            if typeName.contains("韩") { return "韩剧" }
+            if typeName.contains("电影") || typeName.contains("片") { return "电影" }
+            if typeName.contains("剧") { return "电视剧" }
+            return nil
+        }
+    }
+
+    /// 是否同一部：归一化标题相同，且年份不冲突（同年或一方缺失）、
+    /// 类型桶不冲突（同桶或一方认不出）。同名不同年份保留多条。
+    func isSameWork(as other: UnifiedSearchItem) -> Bool {
+        guard !normalizedTitle.isEmpty,
+              normalizedTitle == other.normalizedTitle else { return false }
+        if let a = dedupeYear, let b = other.dedupeYear, a != b { return false }
+        if let a = dedupeBucket, let b = other.dedupeBucket, a != b { return false }
+        return true
+    }
+
+    /// 可达画质等级（用户定：重复的只显示画质最高的那个）。
+    /// 判定口径只用已知路线能力 + 结果自带画质标签，不逐条解析直链：
+    /// 动漫路能橘子/洛雪升真 4K、影视路梯子有 4K 档，两路可达等级同为 3；
+    /// 标签标 4K 记 3、标 1080 记 2，取路线能力与标签的较高者。
+    var qualityTier: Int {
+        let label: String
+        switch self {
+        case .anime(let video): label = video.continu ?? ""
+        case .film(let video): label = video.remarks ?? ""
+        }
+        let labelTier: Int
+        if label.uppercased().contains("4K") {
+            labelTier = 3
+        } else if label.contains("1080") {
+            labelTier = 2
+        } else {
+            labelTier = 0
+        }
+        return max(3, labelTier)
+    }
+
+    /// 保留优先级：先比可达画质等级，同级动漫标题优先动漫路
+    /// （升 4K/登录/历史都在那条）、影视优先影视路，
+    /// 再比信息完整度（封面/集数/年份）。
+    var dedupeScore: Int {
+        var completeness = 0
+        var routePreference = 0
+        switch self {
+        case .anime(let video):
+            routePreference = 1
+            if let pic = video.pic, !pic.isEmpty { completeness += 2 }
+            if video.continu?.isEmpty == false || (video.total ?? 0) > 0 { completeness += 1 }
+            if dedupeYear != nil { completeness += 1 }
+        case .film(let video):
+            if dedupeBucket != "动漫" { routePreference = 1 }
+            if let pic = video.pic, !pic.isEmpty { completeness += 2 }
+            if video.remarks?.isEmpty == false { completeness += 1 }
+            if dedupeYear != nil { completeness += 1 }
+        }
+        return qualityTier * 100 + routePreference * 10 + completeness
+    }
 }
 
 
@@ -160,9 +268,28 @@ final class UnifiedSearchModel: ObservableObject {
         return true
     }
 
+    /// 追加并去重（v1.0.37）：同 id 跳过；同名同年份/同类型只留一条，
+    /// 后到的重复条不追加，已显示的若后到路优先级更高则原地替换
+    /// （同位置，不闪烁跳位）。两路先后到达与分页追加都走这里。
     private func append(_ newItems: [UnifiedSearchItem]) {
-        var seen = Set(items.map(\.id))
-        items.append(contentsOf: newItems.filter { seen.insert($0.id).inserted })
+        var dropped = 0
+        for item in newItems {
+            if items.contains(where: { $0.id == item.id }) {
+                dropped += 1
+                continue
+            }
+            if let index = items.firstIndex(where: { $0.isSameWork(as: item) }) {
+                dropped += 1
+                if item.dedupeScore > items[index].dedupeScore {
+                    items[index] = item
+                }
+                continue
+            }
+            items.append(item)
+        }
+        if dropped > 0 {
+            AppLog.log("[search] dedupe dropped=\(dropped) kept=\(items.count)")
+        }
     }
 }
 
