@@ -75,7 +75,7 @@ enum HhkanSource {
     static func resolve4K(
         title: String, year: String?, partIndex: Int, allowCam: Bool = false
     ) async -> String? {
-        await withTimeout(30) {
+        await withTimeout(40) {
             let hits = try await search(title: title)
             guard let hit = TitleMatch.pick(
                 hits, name: \.name, year: \.year, title: title, videoYear: year,
@@ -249,7 +249,7 @@ enum HhkanSource {
 
     private static let apiSession: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 7
+        config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 12
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -263,7 +263,7 @@ enum HhkanSource {
     static func resolveApp4K(
         title: String, year: String?, partIndex: Int, allowCam: Bool = false
     ) async -> String? {
-        await withTimeout(35) {
+        await withTimeout(45) {
             let hits = try await search(title: title)
             guard let hit = TitleMatch.pick(
                 hits, name: \.name, year: \.year, title: title, videoYear: year,

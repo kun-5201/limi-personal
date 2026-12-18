@@ -208,14 +208,14 @@ enum DduoSource {
     }
 
     /// CO4K 解析入口：App 搜索 → 详情取 CO4K 组 → 该集 token →
-    /// App 解码拿直链（mpd/m3u8 都返回，VLC 播）。约 28 秒封顶；
+    /// App 解码拿直链（mpd/m3u8 都返回，VLC 播）。约 40 秒封顶；
     /// 无 CO4K 组/缺集/Not Found/解码失败都回 nil（梯子继续往下走）。
     /// auth_key 短时效，每次调用现解、不缓存。
     /// allowCam=false（默认）时片名带枪版标记的结果不取。
     static func resolveCO4K(
         title: String, year: String?, partIndex: Int, allowCam: Bool = false
     ) async -> String? {
-        await withTimeout(28) {
+        await withTimeout(40) {
             let hits = try await appSearch(title: title)
             guard let hit = TitleMatch.pick(
                 hits, name: \.name, year: \.year, title: title, videoYear: year,
@@ -233,16 +233,47 @@ enum DduoSource {
         }
     }
 
-    /// CO4K 集号取集：按位置取，partIndex 超出 CO4K 集数回 nil
-    ///（CO4K 常只有前几集，不能拿最后一集冒充缺的集，落回其他线）；
-    /// 单集且集名不是「第N集」式（电影正片/语言版）取唯一那集。
+    /// CO4K 集号取集：先按集名里的集号数字匹配（「第N期/集/话」，
+    /// 排除加更/特辑/发布会等非正片条目），匹配不到再按位置取。
+    /// 2026-12-18 实测《王牌对王牌第九季》CO4K 组顺序是
+    /// 发布会→第1期→第1期加更→第2期…共 27 条，按位置取
+    /// partIndex=0 拿到的是发布会、越往后错得越多。
+    /// partIndex 超出且无集号匹配回 nil（CO4K 常只有前几集，
+    /// 不能拿最后一集冒充缺的集，落回其他线）；单集且集名不是
+    /// 「第N集」式（电影正片/语言版）取唯一那集。
     private static func co4kEpisode(_ episodes: [Episode], partIndex: Int) -> Episode? {
         guard partIndex >= 0, !episodes.isEmpty else { return nil }
+        let want = partIndex + 1
+        let numbered = episodes.compactMap { ep -> (Int, Episode)? in
+            guard let n = episodeNumber(in: ep.name) else { return nil }
+            return (n, ep)
+        }
+        if !numbered.isEmpty {
+            // 同集号多条（正片+加更同号）取不带非正片标记的那条。
+            let hits = numbered.filter { $0.0 == want }.map(\.1)
+            if let hit = hits.first(where: { !isNonMainName($0.name) }) ?? hits.first {
+                return hit
+            }
+            return nil
+        }
         if partIndex < episodes.count { return episodes[partIndex] }
         if episodes.count == 1, !isEpisodicName(episodes[0].name) {
             return episodes[0]
         }
         return nil
+    }
+
+    /// 集名里的集号：「20250829第1期」→1、「第12集」→12；没有回 nil。
+    private static func episodeNumber(in name: String) -> Int? {
+        guard let match = firstMatch(pattern: #"第\s*(\d+)\s*[期集话]"#, in: name)
+        else { return nil }
+        return Int(match)
+    }
+
+    /// 非正片条目标记（加更/特辑/发布会等），同集号时排在正片后面。
+    private static func isNonMainName(_ name: String) -> Bool {
+        ["加更", "特辑", "发布会", "花絮", "预告", "番外", "七天乐", "纯享", "幕后"]
+            .contains { name.contains($0) }
     }
 
     /// 集名是否「第N集」式（剧集单集不能当电影唯一集冒充后面集数）。
@@ -325,7 +356,7 @@ enum DduoSource {
         for base in appBases {
             guard let url = appURL(base: base, path: path, query: query) else { continue }
             var request = URLRequest(
-                url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+                url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
             for (field, value) in appHeaders() {
                 request.setValue(value, forHTTPHeaderField: field)
             }

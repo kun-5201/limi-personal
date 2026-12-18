@@ -285,7 +285,7 @@ enum LxyySource {
             allowSliderPrompt: allowSliderPrompt,
             verificationKey: allowSliderPrompt ? "\(title)|\(partIndex)" : nil)
         else { return nil }
-        return await withTimeout(20) {
+        return await withTimeout(25) {
             let hits = try await search(title: title)
             // 同名多条时逐条看详情，取第一条有 bilibili/qq/youku 组的
             //（2026-12-18 实测《王牌对王牌第九季》第一条只有爱奇艺组、
@@ -317,16 +317,19 @@ enum LxyySource {
                     break
                 }
             }
-            // QQ 无名4K（3840×1610 HEVC）先试：2026-12-18 实测 B站 route
-            // 上游挂了，每次等约 16 秒回 Cloudflare 502，串行排在前面
-            // 把总耗时拖到 12–18 秒、赶不上竞速预算，4K 就这么没了。
-            // B站 route 保留但封顶 5 秒，QQ/优酷封顶 8 秒。
+            // 路由顺序按实测死活排（2026-12-18 晚复测）：
+            // QQ official_musbpyqz 活（《空枪》3840×1610、《仙逆》
+            // 3840×1632 HEVC）先试；B站 musbpyqz 活（4096×1716）
+            // 但 player 耗时波动大，封顶 6 秒；QQ official_mx0bc9vn
+            // 两部 parse 均 502 已死，垫底封顶 5 秒——它排第一时
+            // 固定吃满 8 秒封顶，7 秒竞速预算内洛雪结构性出不来，
+            // 用户看到的就是“没有 4K”。优酷 player 403 同样垫底。
             // 爱奇艺没有对应的 json 路由，地址留给麒麟 rung。
             for (group, route, cap) in [
-                ("qq", "official_mx0bc9vn", 8.0),
                 ("qq", "official_musbpyqz", 8.0),
-                ("bilibili", "official_musbpyqz", 5.0),
-                ("youku", "official_mxc8lzvc", 8.0),
+                ("bilibili", "official_musbpyqz", 6.0),
+                ("qq", "official_mx0bc9vn", 5.0),
+                ("youku", "official_mxc8lzvc", 5.0),
             ] {
                 guard let ep = episode(groups[group], partIndex: partIndex) else { continue }
                 if let url = await withTimeout(cap, { try await parseEpisode(ep, route: route) }) {

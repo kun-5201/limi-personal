@@ -21,6 +21,151 @@ private enum UnifiedSearchItem: Identifiable {
     }
 }
 
+
+/// 整合搜索状态模型（v1.0.36）：状态放 ObservableObject 里，
+/// 两路结果回来在 MainActor 上追加发布。旧版把 @State 放在 View 里、
+/// 用任务组子任务捕获 View 副本改状态，用户报搜索不到资源；
+/// 接口本机复现两路都通（动漫《仙逆》3 条、CMS《空枪》2 条），
+/// 改成模型持有状态后追加/发布路径单一可靠。
+/// 影视路 provider=juzi 时橘子搜不到/失败再落回 CMS 搜；
+/// 每路 15 秒超时封顶，一路慢不挡另一路先显示。
+@MainActor
+final class UnifiedSearchModel: ObservableObject {
+    @Published private(set) var items: [UnifiedSearchItem] = []
+    @Published private(set) var hasSearched = false
+    @Published private(set) var isLoading = false
+    @Published private(set) var isLoadingMore = false
+    @Published private(set) var errorMessage: String?
+
+    private var animePage = 1
+    private var animeLoaded = 0
+    private var animeTotal = 0
+    private var filmPage = 1
+    private var filmHasMore = false
+    private var generation = 0
+    private var keyword = ""
+    private var provider: LibreTVProvider = .cms
+    private let pageSize = 20
+
+    func clear() {
+        generation += 1
+        items = []
+        hasSearched = false
+        isLoading = false
+        isLoadingMore = false
+        errorMessage = nil
+        animePage = 1
+        animeLoaded = 0
+        animeTotal = 0
+        filmPage = 1
+        filmHasMore = false
+    }
+
+    func search(keyword raw: String, provider: LibreTVProvider) async {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        generation += 1
+        let gen = generation
+        keyword = key
+        self.provider = provider
+        items = []
+        errorMessage = nil
+        hasSearched = true
+        isLoading = true
+        isLoadingMore = false
+        animePage = 1
+        animeLoaded = 0
+        animeTotal = 0
+        filmPage = 1
+        filmHasMore = false
+        AppLog.log("[search] unified start keyword=\(key) provider=\(provider.rawValue)")
+
+        async let animeOK: Bool = searchAnime(key: key, page: 1, gen: gen)
+        async let filmOK: Bool = searchFilm(key: key, page: 1, gen: gen)
+        let (a, f) = await (animeOK, filmOK)
+        guard gen == generation else { return }
+        isLoading = false
+        if items.isEmpty, !a, !f {
+            errorMessage = "搜索失败，请检查网络后重试"
+        }
+        AppLog.log("[search] unified done items=\(items.count) animeOK=\(a) filmOK=\(f)")
+    }
+
+    func loadMore() async {
+        guard hasSearched, !isLoading, !isLoadingMore, !keyword.isEmpty else { return }
+        let wantAnime = animeLoaded < animeTotal
+        let wantFilm = filmHasMore
+        guard wantAnime || wantFilm else { return }
+        isLoadingMore = true
+        let gen = generation
+        let key = keyword
+        if wantAnime {
+            _ = await searchAnime(key: key, page: animePage + 1, gen: gen)
+        }
+        if wantFilm, gen == generation {
+            _ = await searchFilm(key: key, page: filmPage + 1, gen: gen)
+        }
+        if gen == generation { isLoadingMore = false }
+    }
+
+    /// 动漫路一页：15 秒封顶，成功追加并返回 true。
+    private func searchAnime(key: String, page: Int, gen: Int) async -> Bool {
+        let data = await withTimeout(15) {
+            try await APIClient.shared.search(key: key, limit: self.pageSize, page: page)
+        }
+        guard gen == generation else { return true }
+        guard let data else {
+            AppLog.log("[search] anime fail/timeout page=\(page)")
+            return false
+        }
+        animePage = page
+        animeTotal = data.total
+        animeLoaded += data.items.count
+        append(data.items.map { .anime($0) })
+        AppLog.log("[search] anime page=\(page) got=\(data.items.count) total=\(data.total)")
+        return true
+    }
+
+    /// 影视路一页：provider=juzi 先橘子、搜不到/失败落回 CMS；
+    /// CMS 路内部已有其他源回落。每路 15 秒封顶。
+    private func searchFilm(key: String, page: Int, gen: Int) async -> Bool {
+        var list: [LibreTVVideo]?
+        if provider == .juzi, page == 1 {
+            let juzi = await withTimeout(15) {
+                try await JuziSource.search(keyword: key, page: page)
+            }
+            if let juzi, !juzi.items.isEmpty {
+                list = juzi.items.map { $0.toLibreTVVideo() }
+                AppLog.log("[search] film juzi got=\(list?.count ?? 0)")
+            } else {
+                AppLog.log("[search] film juzi empty/fail, fallback cms")
+            }
+        }
+        if list == nil {
+            list = await withTimeout(15) {
+                try await LibreTVSource.search(keyword: key, page: page)
+            }
+            if let list {
+                AppLog.log("[search] film cms page=\(page) got=\(list.count)")
+            }
+        }
+        guard gen == generation else { return true }
+        guard let list else {
+            AppLog.log("[search] film fail/timeout page=\(page)")
+            return false
+        }
+        filmPage = page
+        filmHasMore = !list.isEmpty
+        append(list.map { .film($0) })
+        return true
+    }
+
+    private func append(_ newItems: [UnifiedSearchItem]) {
+        var seen = Set(items.map(\.id))
+        items.append(contentsOf: newItems.filter { seen.insert($0.id).inserted })
+    }
+}
+
 struct SearchView: View {
     @StateObject private var api = APIClient.shared
     // v1.0.4：首页搜索框点过来时用的聚焦请求位（AnimerepApp 持有，
@@ -32,24 +177,13 @@ struct SearchView: View {
     private var provider: LibreTVProvider {
         LibreTVProvider(rawValue: providerRaw) ?? .cms
     }
-    private var hasFilmSource: Bool {
-        provider == .juzi || LibreTVSource.effectiveBaseURL != nil
-    }
-
     @State private var keyword = ""
-    @State private var items: [UnifiedSearchItem] = []
-    @State private var hasSearched = false
-    @State private var isLoading = false
-    @State private var isLoadingMore = false
-    @State private var errorMessage: String?
-    // 两路各自的分页状态；整合列表按到达顺序追加，先回先显示。
-    @State private var animePage = 1
-    @State private var animeLoaded = 0
-    @State private var animeTotal = 0
-    @State private var filmPage = 1
-    @State private var filmHasMore = false
-    // 搜索代次：新搜索/清空后，旧请求迟到结果直接丢弃。
-    @State private var searchGeneration = 0
+    @StateObject private var model = UnifiedSearchModel()
+    private var items: [UnifiedSearchItem] { model.items }
+    private var hasSearched: Bool { model.hasSearched }
+    private var isLoading: Bool { model.isLoading }
+    private var isLoadingMore: Bool { model.isLoadingMore }
+    private var errorMessage: String? { model.errorMessage }
     // v1.0.4：原版搜索页两块——热门搜索（/app/video/list 按 hits 排序取前 6，
     // 没有专用接口，名字不写死）+ 本机搜索关键词历史（UserDefaults 存，
     // 去重、最新在前、最多 20 个）。
@@ -216,17 +350,7 @@ struct SearchView: View {
     }
 
     private func clearResults() {
-        searchGeneration += 1
-        items = []
-        hasSearched = false
-        isLoading = false
-        isLoadingMore = false
-        errorMessage = nil
-        animePage = 1
-        animeLoaded = 0
-        animeTotal = 0
-        filmPage = 1
-        filmHasMore = false
+        model.clear()
     }
 
     /// 首页搜索框点过来时聚焦输入框：切 tab 后视图刚出现，直接聚焦可能丢，
@@ -371,128 +495,17 @@ struct SearchView: View {
         UserDefaults.standard.removeObject(forKey: searchHistoryKey)
     }
 
-    // MARK: - 整合搜索（v1.0.35）
+    // MARK: - 整合搜索（v1.0.35，状态模型 v1.0.36）
 
-    /// 一次搜索两路并行：动漫共和国 + 影视源。先回来的一路先显示，
-    /// 后回来的补上；一路失败另一路照常，失败写日志；两路都失败才报错。
     private func search() async {
         let key = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
-        searchGeneration += 1
-        let generation = searchGeneration
-        items = []
-        errorMessage = nil
-        hasSearched = true
-        isLoading = true
-        isLoadingMore = false
-        animePage = 1
-        animeLoaded = 0
-        animeTotal = 0
-        filmPage = 1
-        filmHasMore = false
         saveSearchKeyword(key)
-        AppLog.log("[search] unified start keyword=\(key)")
-
-        var failures: [String] = []
-        await withTaskGroup(of: String?.self) { group in
-            group.addTask { @MainActor in
-                await self.searchAnime(key: key, page: 1, generation: generation)
-            }
-            group.addTask { @MainActor in
-                await self.searchFilm(key: key, page: 1, generation: generation)
-            }
-            for await failure in group {
-                if let failure { failures.append(failure) }
-            }
-        }
-        guard generation == searchGeneration else { return }
-        isLoading = false
-        if items.isEmpty, failures.count == 2 {
-            errorMessage = failures.first
-        }
-        AppLog.log("[search] unified done items=\(items.count) failures=\(failures.count)")
+        await model.search(keyword: key, provider: provider)
     }
 
-    /// 动漫路一页：成功把结果追加进整合列表（按 id 去重），
-    /// 返回 nil；失败写日志并返回错误描述。
-    @MainActor
-    private func searchAnime(key: String, page: Int, generation: Int) async -> String? {
-        do {
-            let data = try await api.search(key: key, limit: pageSize, page: page)
-            guard generation == searchGeneration else { return nil }
-            animePage = page
-            animeTotal = data.total
-            animeLoaded += data.items.count
-            appendItems(data.items.map { .anime($0) })
-            AppLog.log("[search] anime page=\(page) got=\(data.items.count) total=\(data.total)")
-            return nil
-        } catch {
-            AppLog.log("[search] anime fail page=\(page) error=\(error.localizedDescription)")
-            return error.localizedDescription
-        }
-    }
-
-    /// 影视路一页：没配源静默跳过（不算失败）；成功追加，失败写日志。
-    @MainActor
-    private func searchFilm(key: String, page: Int, generation: Int) async -> String? {
-        guard hasFilmSource else {
-            AppLog.log("[search] film skipped no source")
-            return nil
-        }
-        do {
-            let list: [LibreTVVideo]
-            if provider == .juzi {
-                let (_, juziItems) = try await JuziSource.search(keyword: key, page: page)
-                list = juziItems.map { $0.toLibreTVVideo() }
-            } else {
-                list = try await LibreTVSource.search(keyword: key, page: page)
-            }
-            guard generation == searchGeneration else { return nil }
-            filmPage = page
-            // CMS 接口不回总数：某页回空即视为到底。
-            filmHasMore = !list.isEmpty
-            appendItems(list.map { .film($0) })
-            AppLog.log("[search] film page=\(page) got=\(list.count)")
-            return nil
-        } catch {
-            AppLog.log("[search] film fail page=\(page) error=\(error.localizedDescription)")
-            return error.localizedDescription
-        }
-    }
-
-    private func appendItems(_ newItems: [UnifiedSearchItem]) {
-        var seen = Set(items.map(\.id))
-        items.append(contentsOf: newItems.filter { seen.insert($0.id).inserted })
-    }
-
-    /// 滑到底：两路各自还有下一页的并行补一页，追加进同一列表。
     private func loadMore() async {
-        guard hasSearched, !isLoading, !isLoadingMore else { return }
-        let key = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return }
-        let wantAnime = animeLoaded < animeTotal
-        let wantFilm = filmHasMore
-        guard wantAnime || wantFilm else { return }
-        isLoadingMore = true
-        let generation = searchGeneration
-        let nextAnimePage = animePage + 1
-        let nextFilmPage = filmPage + 1
-        await withTaskGroup(of: String?.self) { group in
-            if wantAnime {
-                group.addTask { @MainActor in
-                    await self.searchAnime(key: key, page: nextAnimePage, generation: generation)
-                }
-            }
-            if wantFilm {
-                group.addTask { @MainActor in
-                    await self.searchFilm(key: key, page: nextFilmPage, generation: generation)
-                }
-            }
-            for await _ in group {}
-        }
-        if generation == searchGeneration {
-            isLoadingMore = false
-        }
+        await model.loadMore()
     }
 }
 

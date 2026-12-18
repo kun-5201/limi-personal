@@ -213,13 +213,17 @@ final class APIClient: ObservableObject {
     // MARK: - 通用请求
 
     /// 返回解密后的 JSON 文本。加密响应以 "<rsa>.<aes>" 形式出现；明文 JSON 以 "{" 开头。
+    /// 缓存 host 网络失败时清缓存、用内置兜底 host 重试一次：
+    /// 注册表 host 会轮换/失效，缓存 6 小时内 host 死了旧版直接
+    /// 全接口报错（搜索/首页都挂）直到缓存过期。
     private func fetchText(
         path: String,
         method: String = "GET",
         query: [String: String] = [:],
-        encryptedBody: String? = nil
+        encryptedBody: String? = nil,
+        isRetry: Bool = false
     ) async throws -> String {
-        let host = try await apiHost()
+        let host = isRetry ? Self.fallbackHost : try await apiHost()
         var components = URLComponents(string: host + path)
         if !query.isEmpty {
             components?.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -236,6 +240,14 @@ final class APIClient: ObservableObject {
             (data, response) = try await session.data(for: request)
         } catch {
             AppLog.log("接口网络失败 \(method) \(path)：\(error.localizedDescription)")
+            if !isRetry, host != Self.fallbackHost {
+                UserDefaults.standard.removeObject(forKey: hostCacheKey)
+                UserDefaults.standard.removeObject(forKey: hostCacheTimeKey)
+                AppLog.log("接口换兜底 host 重试 \(method) \(path)")
+                return try await fetchText(
+                    path: path, method: method, query: query,
+                    encryptedBody: encryptedBody, isRetry: true)
+            }
             throw APIError.network(error)
         }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {

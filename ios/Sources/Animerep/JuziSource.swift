@@ -931,17 +931,40 @@ enum JuziSource {
         for line in lines where !order.contains(line.source) {
             order.append(line.source)
         }
-        // 先逐条解析，收齐 http 直链候选（按 order 排好）。
-        var candidates: [(line: JuziLineVideo, parsed: JuziParsed)] = []
-        for source in order where !excluding.contains(source) {
-            guard let line = lines.first(where: { $0.source == source }) else { continue }
-            // 枪版不过自动取片：线路名带枪版标记的跳过（v1.0.23）。
-            guard !CamFilter.isCam(line.sourceCN) else { continue }
-            guard let parsed = try? await parse(source: line.source, path: line.path),
-                parsed.playURL.hasPrefix("http://") || parsed.playURL.hasPrefix("https://")
-            else { continue }
-            candidates.append((line, parsed))
+        // 各线并行解析，收齐 http 直链候选（按 order 排好）。
+        // 旧版逐条串行：2026-12-18 实测《仙逆》第1集 11 条线
+        // 每条 3.6–11.7 秒、合计 96 秒才进入探活，4K-3 明明
+        // 第一条 10 秒就解析好了也要等其余全解析完，用户体感
+        // 就是长时间没 4K。并行后总耗时约等于最慢一条。
+        let wanted: [(rank: Int, line: JuziLineVideo)] = order.enumerated().compactMap {
+            rank, source in
+            guard !excluding.contains(source),
+                let line = lines.first(where: { $0.source == source }),
+                // 枪版不过自动取片：线路名带枪版标记的跳过（v1.0.23）。
+                !CamFilter.isCam(line.sourceCN)
+            else { return nil }
+            return (rank, line)
         }
+        var collected: [(rank: Int, line: JuziLineVideo, parsed: JuziParsed)] = []
+        await withTaskGroup(
+            of: (Int, JuziLineVideo, JuziParsed)?.self
+        ) { group in
+            for (rank, line) in wanted {
+                group.addTask {
+                    guard let parsed = try? await parse(source: line.source, path: line.path),
+                        parsed.playURL.hasPrefix("http://")
+                            || parsed.playURL.hasPrefix("https://")
+                    else { return nil }
+                    return (rank, line, parsed)
+                }
+            }
+            for await item in group {
+                if let item { collected.append(item) }
+            }
+        }
+        let candidates: [(line: JuziLineVideo, parsed: JuziParsed)] = collected
+            .sorted { $0.rank < $1.rank }
+            .map { ($0.line, $0.parsed) }
         guard !candidates.isEmpty else { return nil }
         // 探活通过的优先播。
         for (line, parsed) in candidates {
