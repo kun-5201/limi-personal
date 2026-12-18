@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 整合搜索结果项：动漫（动漫共和国）与影视（CMS/默认路）两路结果
 /// 合并在同一个网格里，点开进各自详情页。
-private enum UnifiedSearchItem: Identifiable {
+enum UnifiedSearchItem: Identifiable {
     case anime(Video)
     case film(LibreTVVideo)
 
