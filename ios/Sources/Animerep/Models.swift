@@ -119,9 +119,12 @@ struct ResolvedURL: Identifiable, Hashable {
     /// 也因此不接受 vcodec 参数（run 48000116513 的 extra argument 就是
     /// 这么来的）；所以 vcodec 无默认值，由下面显式 init 赋值。
     let vcodec: String?
+    /// 播放直链需要的请求头（橘子 4K-3 等解析返回的 Referer/UA）：
+    /// 手动切回这一档时也要带上，不能只在自动升档那一次有。
+    let headers: [String: String]
 
-    /// 显式初始化器（vcodec 缺省为 nil）。id 用默认 UUID()。
-    init(url: String, name: String, type: String, bitrate: Int?, width: Int?, height: Int?, vcodec: String? = nil) {
+    /// 显式初始化器（vcodec/headers 缺省为空）。id 用默认 UUID()。
+    init(url: String, name: String, type: String, bitrate: Int?, width: Int?, height: Int?, vcodec: String? = nil, headers: [String: String] = [:]) {
         self.url = url
         self.name = name
         self.type = type
@@ -129,6 +132,7 @@ struct ResolvedURL: Identifiable, Hashable {
         self.width = width
         self.height = height
         self.vcodec = vcodec
+        self.headers = headers
     }
 
     /// 编码是 H.264/AVC（苹果全平台通播）。vcodec 为空时不判断，返回 false。

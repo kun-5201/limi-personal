@@ -451,82 +451,30 @@ struct LibreTVDetailView: View {
         }
     }
 
-    /// 点播：先实时解析当前集（token 有时效，每集现解析），
-    /// 解析失败自动换线（resolveEpisode 内按线路优先级逐条试，
-    /// 接受前先探活）；解析成功后走 VLC 直连播，全屏切集时再实时解析该集。
-    /// 播放中某条线路播不了，会话会带着已试线路集合重新解析下一条，
-    /// 换线后这里更新“正在播”的线路名。
-    /// 电影只有一集：服务端可能把一部电影拆成第 1/2/3 集返回（比如
-    /// 龙的传人），点“播放”按集号顺序逐集试，第一个能解析出可播线路的
-    /// 就播；电视剧只试当前选中的那一集。
+    /// 点播（橘子默认路）：直接交给会话的梯子模式（v1.0.38）——
+    /// 会话内 resolver 先竞速梯子 4K（迟到进面板自动升）、再走
+    /// 橘子自家线路，切集/换线每集都重新试梯子，画质面板与
+    /// CMS 路同一套。旧版这里先预解析一次再 playJuzi，迟到 4K
+    /// 没处去、切集也不再试梯子。解析失败由播放器报错页呈现，
+    /// “正在播”线路名经 onDirectLineChanged 回写。
     private func playJuziSelected() {
-        guard let detail = juziDetail, let part = currentPart,
-            let episode = JuziSource.episodeNumber(fromName: part)
-        else { return }
+        guard let detail = juziDetail, let part = currentPart else { return }
         selectedPart = part
-        juziResolving = true
+        juziResolving = false
         juziResolveError = nil
         let choice = juziLineChoice
-        let candidates = isMovie ? juziEpisodes : [episode]
+        let names = detail.episodes.map { JuziSource.episodeName($0) }
+        playerSession.onDirectLineChanged = { next in
+            juziPlayingLine = next.displayLineName
+        }
+        // 历史续播的时间点：起播这一刻才交给会话，loadPart 只消费一次。
+        playerSession.pendingStartTime = pendingResumeTime
+        pendingResumeTime = 0
         Task {
-            var resolved: JuziResolved?
-            var resolvedName = part
-            // 线路“自动”时先试洛雪 4K（4096×1716，高于 Juzi 自家 4K-3）；
-            // 没有/播不了再走 Juzi 自己的线路（含 4K-3）；手动选了线的
-            // 尊重用户选择，不插队。播不了时会话的换线机制会带着失败集合
-            // 重新解析，洛雪那 rung 被跳过、直接试 Juzi 的线。
-            if choice == .auto,
-                let lxyy = await QualityLadder.lxyyCandidate(
-                    title: video.name, year: video.year,
-                    partIndex: isMovie ? 0 : max(0, episode - 1))
-            {
-                resolved = lxyy
-                resolvedName = part
-            } else {
-                for candidate in candidates {
-                    if let hit = await JuziSource.resolveEpisode(
-                        detail: detail, episode: candidate, preferredLine: choice)
-                    {
-                        resolved = hit
-                        resolvedName = JuziSource.episodeName(candidate)
-                        break
-                    }
-                }
-            }
-            if let resolved {
-                await MainActor.run {
-                    juziResolving = false
-                    selectedPart = resolvedName
-                    juziPlayingLine = resolved.displayLineName
-                }
-                let names = detail.episodes.map { JuziSource.episodeName($0) }
-                playerSession.onDirectLineChanged = { next in
-                    juziPlayingLine = next.displayLineName
-                }
-                // 解析只做一次：上面解析出的结果先给“正在播”显示用，
-                // playJuzi 里 loadPart 第一次调解析器时直接复用这份结果，
-                // 不再对同一集解析第二次（两次解析浪费一次请求，token 还可能变）。
-                // 切集 / 换线时解析器再按正常流程实时解析。
-                var firstResolved: JuziResolved? = resolved
-                // 历史续播的时间点：起播这一刻才交给会话，loadPart 只消费一次。
-                playerSession.pendingStartTime = pendingResumeTime
-                pendingResumeTime = 0
-                await playerSession.playJuzi(episodes: names, part: resolvedName) { name, excluding in
-                    if excluding.isEmpty, name == resolvedName, let cached = firstResolved {
-                        firstResolved = nil
-                        return cached
-                    }
-                    guard let ep = JuziSource.episodeNumber(fromName: name) else { return nil }
-                    return await JuziSource.resolveEpisode(
-                        detail: detail, episode: ep, preferredLine: choice, excluding: excluding)
-                }
-            } else {
-                await MainActor.run {
-                    juziResolving = false
-                    playerSession.pendingStartTime = 0
-                    juziResolveError = "该集没有可播的线路，换条线路或稍后重试"
-                }
-            }
+            await playerSession.playJuzi(
+                episodes: names, part: part,
+                title: video.name, year: video.year, isMovie: isMovie,
+                detail: detail, choice: choice)
         }
     }
 }

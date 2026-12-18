@@ -113,15 +113,17 @@ final class VLCPlayer: NSObject, ObservableObject {
     }
 
     /// 换源：URL + 保留的播放进度（秒）。换集 / 换画质 / 历史续播都走这里。
-    func load(urlString: String, startTime: Double = 0) {
+    /// headers 是解析返回的请求头（橘子 4K-3 等）：libvlc 只认
+    /// http-referrer / http-user-agent 两项，其余键记日志不硬塞。
+    func load(urlString: String, startTime: Double = 0, headers: [String: String] = [:]) {
         guard let url = normalizedURL(urlString) else {
             errorMessage = "播放地址无效"
             return
         }
-        load(url: url, startTime: startTime)
+        load(url: url, startTime: startTime, headers: headers)
     }
 
-    func load(url: URL, startTime: Double = 0) {
+    func load(url: URL, startTime: Double = 0, headers: [String: String] = [:]) {
         isStoppedByUser = false
         isPaused = false
         errorMessage = nil
@@ -130,6 +132,19 @@ final class VLCPlayer: NSObject, ObservableObject {
         lastLoadDate = Date()
         pendingSeek = startTime > 0 ? startTime : nil
         let media = VLCMedia(url: url)
+        for (key, value) in headers {
+            switch key.lowercased() {
+            case "referer", "referrer":
+                media.addOption(":http-referrer=\(value)")
+            case "user-agent":
+                media.addOption(":http-user-agent=\(value)")
+            default:
+                break
+            }
+        }
+        if !headers.isEmpty {
+            AppLog.log("[vlc] load headers keys=\(headers.keys.sorted().joined(separator: ","))")
+        }
         media.addOption(":network-caching=3000")
         media.addOption(":live-caching=3000")
         media.addOption(":http-reconnect")

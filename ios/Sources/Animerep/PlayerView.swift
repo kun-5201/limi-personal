@@ -90,6 +90,7 @@ final class PlayerSession: ObservableObject {
         guard !episodes.isEmpty else { return }
         juziEpisodeResolver = nil
         juziResolvedByPart = [:]
+        juziDetailContext = nil
         isQualityLadderMode = false
         onlyCamAvailable = false
         directQualityOptions = []
@@ -121,6 +122,7 @@ final class PlayerSession: ObservableObject {
         guard !episodes.isEmpty else { return }
         juziEpisodeResolver = nil
         juziResolvedByPart = [:]
+        juziDetailContext = nil
         directVideo = video
         group = PlayGroup(
             play: "libretv-direct", play_zh: "影视源",
@@ -137,7 +139,9 @@ final class PlayerSession: ObservableObject {
         anime4KTask?.cancel()
         anime4KTask = nil
         qualityOptionsLoadedForPart = nil
+        qualityProbeLastAt = [:]
         manualQualitySwitchPart = nil
+        failedResetDoneForPart = nil
         onlyCamAvailable = false
         directQualityOptions = []
         let currentSourceID = video.source?.id
@@ -168,6 +172,9 @@ final class PlayerSession: ObservableObject {
     /// 历史页点按靠它回影视详情续播，不走动漫共和国详情。
     var directVideo: LibreTVVideo?
     var juziEpisodeResolver: ((String, Set<String>) async -> JuziResolved?)?
+    /// 橘子默认路上下文（v1.0.38 进梯子模式后画质面板探查用）：
+    /// 详情 + 选线 + 是否电影；CMS 路为 nil。
+    private var juziDetailContext: (detail: JuziDetail, choice: JuziLineChoice, isMovie: Bool)?
     /// 当前在播的线路（换线重试时把它记进失败集合）。
     var juziCurrentSource: String?
     /// 本集已试过且播不了的线路（解析失败、探活失败、播放失败都记进来）。
@@ -198,6 +205,15 @@ final class PlayerSession: ObservableObject {
         let label: String
         let url: String
         let isCam: Bool
+        /// 解析返回的请求头（橘子线），切到这一档时带给 VLC。
+        var headers: [String: String] = [:]
+        /// 这一档刚播失败过：面板标记（不永久移除，重探/手点可重试）。
+        var isFailed: Bool = false
+    }
+
+    /// 是否有画质档位入口（竖屏/更多菜单用）：梯子模式或动漫多档。
+    var hasQualityEntry: Bool {
+        isQualityLadderMode || resolved.count > 1
     }
 
     @Published var directQualityOptions: [DirectQualityOption] = []
@@ -207,52 +223,94 @@ final class PlayerSession: ObservableObject {
     @Published var onlyCamAvailable = false
     /// 已取过画质选项的（标题|集名）：切集才重新取；同一集不再重复解析。
     private var qualityOptionsLoadedForPart: String?
+    /// 没探到 4K 时的探查冷却（key→上次探查时间）：不置 loaded
+    /// 标记（旧版置了永不重探），但 45 秒内不重复全量探查。
+    private var qualityProbeLastAt: [String: Date] = [:]
     private var qualityOptionsTask: Task<Void, Never>?
+    /// 失败集合重置只做一次/集（防换线死循环，见 retryDirectLine）。
+    private var failedResetDoneForPart: String?
     /// 用户手动切过画质的集：迟到 4K 只进面板、不再自动升档抢方向盘。
     private var manualQualitySwitchPart: String?
 
-    /// 刷新当前集的画质选项（后台并行解析各 rung，逐档发布；普通档一位
-    /// 都没有时再探查枪版）。起播后、切集后、打开画质面板时调；同一集
-    /// 只取一次；切集时旧任务取消、旧集结果不盖新集。
-    func refreshDirectQualityOptions() async {
-        guard isQualityLadderMode, !ladderTitle.isEmpty else { return }
-        let key = ladderTitle + "|" + currentPart
-        guard qualityOptionsLoadedForPart != key else { return }
+    /// 刷新当前集的画质选项（后台并行解析各 rung，逐档发布并自动
+    /// 升档；普通档一位都没有时再探查枪版）。起播后、切集后、打开
+    /// 画质面板时调；探到 4K 才置 loaded 标记，没探到不置（旧版
+    /// 没探到也置、永不重探，慢线 4K 永远不显示），只记 45 秒冷却；
+    /// 切集时旧任务取消、旧集结果不盖新集。force 跳过冷却/loaded
+    ///（换线后、用户手动打开面板时）。
+    func refreshDirectQualityOptions(force: Bool = false) async {
+        guard isQualityLadderMode, !ladderTitle.isEmpty else {
+            ladderLog("quality probe skip not-ladder titleEmpty=\(ladderTitle.isEmpty)")
+            return
+        }
+        let part = currentPart
+        let generation = sessionGeneration
+        let key = ladderTitle + "|" + part
+        if !force {
+            if qualityOptionsLoadedForPart == key {
+                ladderLog("quality probe skip loaded key=\(key)")
+                return
+            }
+            if let last = qualityProbeLastAt[key],
+               Date().timeIntervalSince(last) < 45 {
+                ladderLog("quality probe skip cooldown key=\(key)")
+                return
+            }
+        }
+        ladderLog("quality probe start key=\(key) force=\(force) current=\(juziCurrentSource ?? "-")")
+        qualityProbeLastAt[key] = Date()
         qualityOptionsTask?.cancel()
         let task = Task { [weak self] in
             guard let self else { return }
             await MainActor.run { self.directQualityLoading = true }
-            let partIndex = ladderEpisodes.firstIndex(where: { $0.name == currentPart }) ?? 0
-            let candidates = await QualityLadder.allCandidates(
-                title: ladderTitle, year: ladderYear, partIndex: partIndex,
-                directEpisodes: ladderEpisodes, currentSourceID: ladderSourceID,
-                excluding: juziFailedSources,
-                onFound: { [weak self] item in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.ladderTitle + "|" + self.currentPart == key
-                        else { return }
-                        self.mergeQualityOption(DirectQualityOption(
-                            id: item.source, label: item.sourceCN,
-                            url: item.url, isCam: false))
-                    }
-                })
+            let partIndex = ladderEpisodes.firstIndex(where: { $0.name == part }) ?? 0
+            // 播失败的 4K rung 允许重探（不永久排除），其余失败 rung 跳过。
+            let excluding = juziFailedSources.filter { !QualityLadder.is4KRung($0) }
+            let onFound: (JuziResolved) -> Void = { [weak self] item in
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentPart == part,
+                          self.sessionGeneration == generation else { return }
+                    // 探查找到的档和迟到候选同一处理：进面板 +
+                    // 当前档更低时自动升（旧版只合并菜单不自动升，
+                    // 探到 4K 也不会切过去，用户看到没 4K）。
+                    await self.handleLateCandidate(item, part: part)
+                }
+            }
+            let candidates: [JuziResolved]
+            if let context = juziDetailContext {
+                let episode = JuziSource.episodeNumber(fromName: part) ?? 1
+                candidates = await QualityLadder.juziAllCandidates(
+                    detail: context.detail, episode: episode,
+                    title: ladderTitle, year: ladderYear,
+                    partIndex: context.isMovie ? 0 : max(0, episode - 1),
+                    choice: context.choice, excluding: excluding,
+                    onFound: onFound)
+            } else {
+                candidates = await QualityLadder.allCandidates(
+                    title: ladderTitle, year: ladderYear, partIndex: partIndex,
+                    directEpisodes: ladderEpisodes, currentSourceID: ladderSourceID,
+                    excluding: excluding, onFound: onFound)
+            }
             if Task.isCancelled { return }
             var options = candidates.map { item in
                 DirectQualityOption(
-                    id: item.source, label: item.sourceCN, url: item.url, isCam: false)
+                    id: item.source, label: item.qualityLabel,
+                    url: item.url, isCam: false, headers: item.headers)
             }
             // 当前在播的那 rung 要在选项里（比如麒麟兜底播起来时，面板里
             // 没有它那档会找不到当前画质）；没有就按缓存地址补一条。
             if let current = juziCurrentSource,
                !options.contains(where: { $0.id == current }),
-               let cached = juziResolvedByPart[currentPart]
+               let cached = juziResolvedByPart[part]
             {
                 options.append(DirectQualityOption(
-                    id: current, label: cached.sourceCN, url: cached.url,
-                    isCam: cached.sourceCN == "枪版"))
+                    id: current, label: cached.qualityLabel, url: cached.url,
+                    isCam: cached.sourceCN == "枪版", headers: cached.headers))
             }
             var camFound: DirectQualityOption?
-            if options.isEmpty {
+            let hasNonCam = options.contains { !$0.isCam }
+                || directQualityOptions.contains { !$0.isCam }
+            if !hasNonCam, juziDetailContext == nil {
                 if let cam = await QualityLadder.camOnlyCandidate(
                     title: ladderTitle, year: ladderYear, partIndex: partIndex,
                     directEpisodes: ladderEpisodes, currentSourceID: ladderSourceID)
@@ -264,17 +322,26 @@ final class PlayerSession: ObservableObject {
             }
             await MainActor.run {
                 // 切集了：旧集的结果不盖新集。
-                guard self.ladderTitle + "|" + self.currentPart == key else { return }
+                guard self.currentPart == part,
+                      self.sessionGeneration == generation else { return }
                 for option in options { self.mergeQualityOption(option) }
-                self.onlyCamAvailable = camFound != nil
-                if let camFound {
-                    self.directQualityOptions = [camFound]
-                    // 播不起来才到这里：报错文案改成如实说没有非枪版线路。
+                // 枪版只合并、不覆盖：探查期间迟到 4K 已进面板时，
+                // 旧版直接把面板换成只有枪版，迟到 4K 被抹掉。
+                let hasNonCamNow = self.directQualityOptions.contains { !$0.isCam }
+                if let camFound, !hasNonCamNow {
+                    self.mergeQualityOption(camFound)
+                    self.onlyCamAvailable = true
                     if self.errorMessage != nil {
                         self.errorMessage = "该集暂无非枪版线路"
                     }
+                } else {
+                    self.onlyCamAvailable = false
                 }
-                self.qualityOptionsLoadedForPart = key
+                let has4K = self.directQualityOptions.contains { $0.label == "4K" }
+                if has4K {
+                    self.qualityOptionsLoadedForPart = key
+                }
+                ladderLog("quality probe done key=\(key) options=\(self.directQualityOptions.map(\.id).joined(separator: ",")) has4K=\(has4K) loaded=\(has4K)")
                 self.directQualityLoading = false
                 self.qualityOptionsTask = nil
             }
@@ -283,35 +350,91 @@ final class PlayerSession: ObservableObject {
         await task.value
     }
 
-    /// 竞速预算外迟到的候选（慢线 4K 常见）：进画质面板；
+    /// 竞速预算外迟到/探查找到的候选（慢线 4K 常见）：进画质面板；
     /// 当前播的档比它低、用户没手动切过画质时自动升档（保进度）。
     /// 旧版竞速到期直接取消慢 rung，4K 解析出来也被丢掉，面板里没有、
     /// 也不会自动切，用户看到的就是“4K 路线都没了”。
+    /// 守卫拒绝都记原因，日志能直接看出卡在哪一步。
     func handleLateCandidate(_ candidate: JuziResolved, part: String) async {
-        guard isQualityLadderMode, !isStopped, currentPart == part,
-              !juziFailedSources.contains(candidate.source) else { return }
-        ladderLog("late candidate \(candidate.source) label=\(candidate.sourceCN)")
+        guard isQualityLadderMode else {
+            ladderLog("late reject not-ladder source=\(candidate.source)")
+            return
+        }
+        guard !isStopped else {
+            ladderLog("late reject stopped source=\(candidate.source)")
+            return
+        }
+        guard currentPart == part else {
+            ladderLog("late reject part-mismatch source=\(candidate.source) part=\(part) current=\(currentPart)")
+            return
+        }
+        ladderLog("late candidate source=\(candidate.source) label=\(candidate.qualityLabel) host=\(ladderHost(candidate.url))")
         mergeQualityOption(DirectQualityOption(
-            id: candidate.source, label: candidate.sourceCN,
-            url: candidate.url, isCam: false))
+            id: candidate.source, label: candidate.qualityLabel,
+            url: candidate.url, isCam: false, headers: candidate.headers))
+        // 当前没在播（报错/全灭）时迟到候选直接播，不等用户点。
+        if juziCurrentSource == nil, errorMessage != nil,
+           !juziFailedSources.contains(candidate.source) {
+            ladderLog("late play (no current) source=\(candidate.source)")
+            await switchDirectQuality(DirectQualityOption(
+                id: candidate.source, label: candidate.qualityLabel,
+                url: candidate.url, isCam: false, headers: candidate.headers),
+                manual: false)
+            return
+        }
         let currentRank = juziCurrentSource.map { QualityLadder.rank(of: $0) } ?? 6
-        guard candidate.sourceCN == "4K",
-              QualityLadder.rank(of: candidate.source) < currentRank,
-              manualQualitySwitchPart != part,
-              juziCurrentSource != candidate.source
-        else { return }
+        let currentLabel = selectedQuality?.name
+        guard candidate.qualityLabel == "4K" else {
+            ladderLog("late no-upgrade not-4k source=\(candidate.source)")
+            return
+        }
+        guard currentLabel != "4K" else {
+            ladderLog("late no-upgrade already-4k current=\(juziCurrentSource ?? "-")")
+            return
+        }
+        guard !juziFailedSources.contains(candidate.source) else {
+            ladderLog("late no-upgrade failed-rung source=\(candidate.source)")
+            return
+        }
+        guard QualityLadder.rank(of: candidate.source) < currentRank else {
+            ladderLog("late no-upgrade rank source=\(candidate.source) current=\(juziCurrentSource ?? "-")")
+            return
+        }
+        guard manualQualitySwitchPart != part else {
+            ladderLog("late no-upgrade manual-switch part=\(part)")
+            return
+        }
+        guard juziCurrentSource != candidate.source else { return }
         ladderLog("late auto-upgrade to \(candidate.source)")
         await switchDirectQuality(DirectQualityOption(
-            id: candidate.source, label: candidate.sourceCN,
-            url: candidate.url, isCam: false), manual: false)
+            id: candidate.source, label: candidate.qualityLabel,
+            url: candidate.url, isCam: false, headers: candidate.headers),
+            manual: false)
     }
 
     /// 面板选项合并：同档只留 rank 最高的，同 rung 更新地址，按 rank 排。
+    /// 非枪版进来时把枪版档撤掉；失败过的档标记 isFailed 不移除。
     func mergeQualityOption(_ option: DirectQualityOption) {
+        var option = option
+        option.isFailed = juziFailedSources.contains(option.id)
+        if option.isCam, directQualityOptions.contains(where: { !$0.isCam }) {
+            ladderLog("merge skip cam (non-cam exists) id=\(option.id)")
+            return
+        }
         var options = directQualityOptions.filter { $0.id != option.id }
-        if let idx = options.firstIndex(where: { $0.label == option.label && !$0.isCam }) {
+        if !option.isCam {
+            options.removeAll { $0.isCam }
+            if onlyCamAvailable { onlyCamAvailable = false }
+        }
+        if let idx = options.firstIndex(where: { $0.label == option.label && !$0.isCam && !option.isCam }) {
             if QualityLadder.rank(of: option.id) < QualityLadder.rank(of: options[idx].id) {
                 options[idx] = option
+            } else {
+                ladderLog("merge keep existing label=\(option.label) keep=\(options[idx].id) drop=\(option.id)")
+                directQualityOptions = options.sorted {
+                    QualityLadder.rank(of: $0.id) < QualityLadder.rank(of: $1.id)
+                }
+                return
             }
         } else {
             options.append(option)
@@ -319,27 +442,43 @@ final class PlayerSession: ObservableObject {
         directQualityOptions = options.sorted {
             QualityLadder.rank(of: $0.id) < QualityLadder.rank(of: $1.id)
         }
+        ladderLog("merge option id=\(option.id) label=\(option.label) failed=\(option.isFailed) panel=\(directQualityOptions.map(\.id).joined(separator: ","))")
     }
 
     /// 手动切画质（画质面板点按）：换 VLC 地址，尽量保持当前播放位置；
     /// 播不了时走原有换线（失败 rung 记进失败集合，自动试下一 rung）。
+    /// 手点失败过的档 = 明确重试，清掉它的失败标记。
     func switchDirectQuality(_ option: DirectQualityOption, manual: Bool = true) async {
         guard isQualityLadderMode else { return }
         guard juziCurrentSource != option.id else { return }
-        if manual { manualQualitySwitchPart = currentPart }
+        if manual {
+            manualQualitySwitchPart = currentPart
+            juziFailedSources.remove(option.id)
+        }
         let position = player.currentTime
         juziCurrentSource = option.id
         errorMessage = nil
         let item = ResolvedURL(
             url: option.url, name: option.label, type: "hls",
-            bitrate: nil, width: nil, height: nil)
+            bitrate: nil, width: option.label == "4K" ? 3840 : nil,
+            height: nil, headers: option.headers)
         resolved = [item]
         selectedQuality = item
         directURLsByPart[currentPart] = option.url
-        juziResolvedByPart[currentPart] = JuziResolved(
-            url: option.url, source: option.id, sourceCN: option.label, is4K: false)
+        let line = JuziResolved(
+            url: option.url, source: option.id, sourceCN: option.label,
+            is4K: option.label == "4K", headers: option.headers)
+        juziResolvedByPart[currentPart] = line
+        onDirectLineChanged?(line)
+        // 面板里这一档的失败标记清掉（正在重试它）。
+        directQualityOptions = directQualityOptions.map { existing in
+            var copy = existing
+            if copy.id == option.id { copy.isFailed = false }
+            return copy
+        }
         loadGeneration += 1
-        player.load(urlString: option.url, startTime: position)
+        ladderLog("switch quality to \(option.id) label=\(option.label) manual=\(manual) pos=\(String(format: "%.1f", position))")
+        player.load(urlString: option.url, startTime: position, headers: option.headers)
         refreshCurrentResourceSize()
         isResolving = false
         startDirectWatchdog(generation: loadGeneration, part: currentPart)
@@ -351,14 +490,37 @@ final class PlayerSession: ObservableObject {
         await switchDirectQuality(option)
     }
 
-    /// 默认路点播：episodes 是全部集名（详情里拿到的集号），part 是当前集。
-    func playJuzi(episodes: [String], part: String, resolver: @escaping (String, Set<String>) async -> JuziResolved?) async {
+    /// 默认路点播（橘子）：episodes 是全部集名，part 是当前集。
+    /// v1.0.38 起进梯子模式：和 CMS 路同一套画质面板/迟到升档/
+    /// 看门狗换线——旧版不进梯子，迟到 4K 没面板可进、切集 resolver
+    /// 也不再试梯子，橘子路 4K 显示全靠起播那一次竞速。
+    /// resolver：选线“自动”时先竞速梯子 4K（10 秒，迟到走 onLate
+    /// 进面板自动升），没有再走橘子自家线路（含 4K-3，4K 线优先
+    /// 不被探活吞）；手动选线尊重用户选择。切集/换线都走同一
+    /// resolver，每集都重新试梯子。
+    func playJuzi(
+        episodes: [String], part: String,
+        title: String, year: String?, isMovie: Bool,
+        detail: JuziDetail, choice: JuziLineChoice
+    ) async {
         guard !episodes.isEmpty else { return }
-        juziEpisodeResolver = resolver
         juziFailedSources = []
         juziCurrentSource = nil
         juziResolvedByPart = [:]
-        isQualityLadderMode = false
+        juziDetailContext = (detail, choice, isMovie)
+        isQualityLadderMode = true
+        ladderEpisodes = []
+        ladderTitle = title
+        ladderYear = year
+        ladderSourceID = nil
+        qualityOptionsTask?.cancel()
+        qualityOptionsTask = nil
+        anime4KTask?.cancel()
+        anime4KTask = nil
+        qualityOptionsLoadedForPart = nil
+        qualityProbeLastAt = [:]
+        manualQualitySwitchPart = nil
+        failedResetDoneForPart = nil
         onlyCamAvailable = false
         directQualityOptions = []
         group = PlayGroup(
@@ -366,6 +528,39 @@ final class PlayerSession: ObservableObject {
             single_clarity_display: nil, oid: nil, part: episodes)
         directURLsByPart = [:]
         isDirectMode = true
+        juziEpisodeResolver = { [weak self] partName, excluding in
+            guard let episode = JuziSource.episodeNumber(fromName: partName)
+            else { return nil }
+            if choice == .auto,
+               let winner = await QualityLadder.lxyyCandidate(
+                   title: title, year: year,
+                   partIndex: isMovie ? 0 : max(0, episode - 1),
+                   excluding: excluding,
+                   onLate: { candidate in
+                       Task { @MainActor [weak self] in
+                           await self?.handleLateCandidate(candidate, part: partName)
+                       }
+                   })
+            {
+                ladderLog("juzi resolver ladder winner \(winner.source) part=\(partName)")
+                return winner
+            }
+            // 电影可能被拆成第 1/2/3 集：首播时逐集试，第一个能
+            // 解析出线路的就播（换线重试时只试当前集）。
+            let candidates = (isMovie && excluding.isEmpty)
+                ? detail.episodes : [episode]
+            for candidate in candidates {
+                if let hit = await JuziSource.resolveEpisode(
+                    detail: detail, episode: candidate,
+                    preferredLine: choice, excluding: excluding)
+                {
+                    ladderLog("juzi resolver line \(hit.source) label=\(hit.qualityLabel) part=\(partName)")
+                    return hit
+                }
+            }
+            ladderLog("juzi resolver none part=\(partName) excluding=\(excluding.sorted().joined(separator: ","))")
+            return nil
+        }
         await loadPart(part)
     }
 
@@ -393,6 +588,15 @@ final class PlayerSession: ObservableObject {
         juziFailedSources = []
         juziCurrentSource = nil
         manualQualitySwitchPart = nil
+        // 切集清旧集画质面板/标记：旧版不清，上一集的 4K 档留到
+        // 新集面板里、loaded 标记还挡着新集探查（v1.0.38）。
+        directQualityOptions = []
+        onlyCamAvailable = false
+        qualityOptionsLoadedForPart = nil
+        qualityOptionsTask?.cancel()
+        qualityOptionsTask = nil
+        anime4KTask?.cancel()
+        anime4KTask = nil
         errorMessage = nil
         isResolving = true
         currentPart = part
@@ -405,6 +609,13 @@ final class PlayerSession: ObservableObject {
             // 默认路模式：map 里没有时走 juziEpisodeResolver 实时解析
             //（token 有时效，每集现解析）；解析失败留报错，不回落动漫接口。
             if isDirectMode {
+                // 梯子模式每次 loadPart 都重新走 resolver 试梯子：
+                // 旧版切集回来命中缓存直链，resolver 不再试梯子，
+                // 上次的 1080 就一直播下去、4K 永不重试。
+                if isQualityLadderMode {
+                    directURLsByPart.removeValue(forKey: part)
+                    juziResolvedByPart.removeValue(forKey: part)
+                }
                 var directURL = directURLsByPart[part]
                 var directSource: String?
                 // 清晰度按钮显示真实档位（4K / 1080P），不再是“默认”。
@@ -427,15 +638,20 @@ final class PlayerSession: ObservableObject {
                     }
                 }
                 if let directURL {
+                    let cachedLine = juziResolvedByPart[part]
+                    let label = cachedLine?.qualityLabel ?? directLabel ?? "默认"
                     let item = ResolvedURL(
-                        url: directURL, name: directLabel ?? "默认", type: "hls",
-                        bitrate: nil, width: nil, height: nil)
+                        url: directURL, name: label, type: "hls",
+                        bitrate: nil, width: label == "4K" ? 3840 : nil,
+                        height: nil, headers: cachedLine?.headers ?? [:])
                     resolved = [item]
                     selectedQuality = item
                     juziCurrentSource = directSource
+                    if let cachedLine { onDirectLineChanged?(cachedLine) }
                     loadGeneration += 1
-                    AppLog.log("[player] load part=\(part) source=\(directSource ?? "-") host=\(ladderHost(directURL))")
-                    player.load(urlString: directURL, startTime: resumeFrom)
+                    AppLog.log("[player] load part=\(part) source=\(directSource ?? "-") label=\(label) host=\(ladderHost(directURL))")
+                    player.load(urlString: directURL, startTime: resumeFrom,
+                                headers: cachedLine?.headers ?? [:])
                     refreshCurrentResourceSize()
                     isResolving = false
                     // 直连都启动看门狗：CMS 路 directSource 是 nil，
@@ -491,11 +707,15 @@ final class PlayerSession: ObservableObject {
             selectedQuality = chosen
             player.load(urlString: chosen.url, startTime: resumeFrom)
             refreshCurrentResourceSize()
-            // 动漫共和国只有单档 1080P（2026-12-18 实测《仙逆》《完美世界》
-            // 首集/最新集均 1920 宽）：起播不阻塞，后台试 4K 线，拿到自动
-            // 升档（保进度），拿不到就继续播 1080P。已是 4K 档不试。
-            if !chosen.name.localizedCaseInsensitiveContains("4K") {
+            // 动漫共和国官方档名带“4K”但实测流只有 1920 宽（假 4K
+            // 标签，2026-12-18 实测）：旧版看档名含 4K 就不试升档，
+            // 升档被假标签抑制。改看真实宽度：<3840（或宽度未知）
+            // 就后台试 4K 线，拿到自动升档（保进度），拿不到继续播。
+            if (chosen.width ?? 0) < 3840 {
+                ladderLog("anime4k trigger part=\(part) chosen=\(chosen.name) width=\(chosen.width ?? -1)")
                 startAnime4KUpgrade(part: part, generation: generation)
+            } else {
+                ladderLog("anime4k skip already-true-4k part=\(part) width=\(chosen.width ?? -1)")
             }
             startProgressReporting()
             saveLocalHistory()
@@ -511,17 +731,27 @@ final class PlayerSession: ObservableObject {
     }
 
     /// 梯子模式才刷新画质选项（其他模式不用，后台跑、不挡播放）。
-    private func triggerQualityRefresh() {
-        guard isQualityLadderMode else { return }
-        // 正片真播起来（进度 >3 秒）后再后台探画质，不抢起播带宽；
-        // 一直播不起来就不探（看门狗换线优先），最多等 40 秒。
+    /// 起播后稍等就探：进度 >3 秒立刻探；一直播不起来（进度不动/
+    /// 报错）最多等约 6 秒也探——旧版等 currentTime>3、40 秒超时
+    /// 直接放弃，播不顺时画质面板永远是空的、4K 永不探。
+    private func triggerQualityRefresh(force: Bool = false) {
+        guard isQualityLadderMode else {
+            ladderLog("quality trigger skip not-ladder")
+            return
+        }
         let part = currentPart
+        ladderLog("quality trigger part=\(part) force=\(force)")
         Task { [weak self] in
-            for _ in 0..<20 {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard let self, !self.isStopped, self.currentPart == part else { return }
-                if self.player.currentTime > 3 {
-                    await self.refreshDirectQualityOptions()
+            for tick in 0..<6 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !self.isStopped, self.currentPart == part else {
+                    ladderLog("quality trigger abort part changed/stopped")
+                    return
+                }
+                if self.player.currentTime > 3 || self.errorMessage != nil
+                    || tick == 5 {
+                    ladderLog("quality trigger fire part=\(part) t=\(String(format: "%.1f", self.player.currentTime)) tick=\(tick)")
+                    await self.refreshDirectQualityOptions(force: force)
                     return
                 }
             }
@@ -529,13 +759,20 @@ final class PlayerSession: ObservableObject {
     }
 
     /// 切换画质：先取当前进度，再换源，进度保留。
-    func switchQuality(_ item: ResolvedURL) async {
+    /// manual=false 是自动回落（播失败降档）：不写手动偏好、
+    /// 不置手动标记——旧版回落也写，之后迟到/重探的 4K 被
+    /// “用户手动切过”挡住永不自动升（v1.0.38）。
+    func switchQuality(_ item: ResolvedURL, manual: Bool = true) async {
         guard selectedQuality?.id != item.id else { return }
         let position = player.currentTime
-        manualQualitySwitchPart = currentPart
-        preferredQualityName = item.name
+        if manual {
+            manualQualitySwitchPart = currentPart
+            preferredQualityName = item.name
+            failedQualityIds.remove(item.id)
+        }
         selectedQuality = item
-        player.load(urlString: item.url, startTime: position)
+        ladderLog("switchQuality name=\(item.name) width=\(item.width ?? -1) manual=\(manual) pos=\(String(format: "%.1f", position))")
+        player.load(urlString: item.url, startTime: position, headers: item.headers)
         refreshCurrentResourceSize()
     }
 
@@ -543,113 +780,261 @@ final class PlayerSession: ObservableObject {
 
     private var anime4KTask: Task<Void, Never>?
 
-    /// 动漫点播后后台试 4K：橘子自建4K-3 先（2026-12-18 实测《仙逆》
-    /// 《完美世界》首集/最新集均 3840 宽 HEVC，解析约 1.5 秒），没有再试
-    /// 洛雪 QQ 4K（同日实测 3840 宽，搜索+详情+解析约 12 秒）。
-    /// 集号对齐双保险：橘子只认标题精确命中 + 该集有 4K-3 线；两路都用
-    /// playlist 总时长和当前集时长比对（差 >12% 判错集，宁可不升档
-    /// 也不能播错集——洛雪《斗破苍穹》会前缀命中剧场版单集）。
+    /// 动漫 4K 候选：exactMatch = 橘子标题归一化精确命中清单
+    /// （集号/标题双对齐），时长拿不到时可放行；洛雪可能前缀
+    /// 命中异片，必须时长可比对才升。
+    private struct Anime4KCandidate {
+        let url: String
+        let source: String
+        let headers: [String: String]
+        let exactMatch: Bool
+    }
+
+    /// 动漫点播后后台试 4K：橘子 4K-3 与洛雪 QQ 4K 并行竞速
+    /// （各 20 秒封顶、总约 25 秒），先到先验时长、验过就升；
+    /// 一路被时长拒了落另一路，不串行等满。旧版串行：橘子全线
+    /// 解析探活先吃掉大半分钟，洛雪再排队，4K 迟迟不显示。
+    /// 集号对齐：橘子只认标题归一化精确命中 + 该集有 4K-3 线，
+    /// exclusive 只解析那条线、探活失败不判死；时长明确不符
+    /// （差 >12%）才拒，拿不到时长时精确命中放行。
     /// 用户手动切过画质的集只把 4K 档加进画质菜单、不自动升。
     private func startAnime4KUpgrade(part: String, generation: Int) {
         anime4KTask?.cancel()
         let title = video.name
         let year = video.year
         anime4KTask = Task { [weak self] in
-            guard let self, let episode = Self.animeEpisodeNumber(part) else { return }
-            var candidate: (url: String, label: String)?
-            if let juzi = await self.animeJuzi4K(title: title, year: year, episode: episode) {
-                candidate = (juzi, "4K")
-            } else if let attempt = await LxyySource.resolve4K(
-                title: title, year: year, partIndex: episode - 1,
-                allowCam: false, allowSliderPrompt: false),
-                let url = attempt.playbackURL
-            {
-                candidate = (url, "4K")
-            }
-            guard let candidate, !Task.isCancelled else {
-                ladderLog("anime4k none title=\(title) ep=\(episode)")
+            guard let self else { return }
+            guard let episode = Self.animeEpisodeNumber(part) else {
+                ladderLog("anime4k skip no-episode-number part=\(part)")
                 return
             }
-            // 时长比对防错集：当前集时长还没出来就等几秒；候选时长
-            // 拿不到时橘子精确命中可放行，洛雪不行（上面 candidate
-            // 来源不区分，这里统一要求时长可比对才升，保守）。
-            var currentDuration = 0.0
-            for _ in 0..<10 {
-                currentDuration = await MainActor.run { self.player.duration }
-                if currentDuration > 60 { break }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-            guard let candidateDuration = await Self.playlistDuration(candidate.url),
-                  currentDuration > 60,
-                  abs(candidateDuration - currentDuration) / currentDuration <= 0.12
-            else {
-                ladderLog("anime4k reject duration title=\(title) ep=\(episode) cur=\(Int(currentDuration))")
-                return
-            }
-            await MainActor.run {
-                guard !self.isStopped, self.currentPart == part,
-                      generation == self.sessionGeneration, !self.isDirectMode,
-                      self.selectedQuality?.name.localizedCaseInsensitiveContains("4K") != true
-                else { return }
-                let item = ResolvedURL(
-                    url: candidate.url, name: candidate.label, type: "hls",
-                    bitrate: nil, width: 3840, height: nil)
-                if !self.resolved.contains(where: { $0.url == candidate.url }) {
-                    self.resolved.insert(item, at: 0)
+            ladderLog("anime4k start title=\(title) ep=\(episode) part=\(part)")
+            await withTaskGroup(of: Anime4KCandidate?.self) { group in
+                group.addTask { [weak self] in
+                    guard let self else { return nil }
+                    let hit = await withTimeout(20) {
+                        await self.animeJuzi4K(title: title, year: year, episode: episode)
+                    } ?? nil
+                    ladderLog("anime4k juzi stage result=\(hit != nil)")
+                    return hit
                 }
-                ladderLog("anime4k found title=\(title) ep=\(episode) host=\(ladderHost(candidate.url))")
-                guard self.manualQualitySwitchPart != part else { return }
-                let position = self.player.currentTime
-                self.selectedQuality = item
-                self.player.load(urlString: candidate.url, startTime: position)
-                self.refreshCurrentResourceSize()
+                group.addTask {
+                    let attempt = await withTimeout(20) {
+                        await LxyySource.resolve4K(
+                            title: title, year: year, partIndex: episode - 1,
+                            allowCam: false, allowSliderPrompt: false)
+                    } ?? nil
+                    ladderLog("anime4k lxyy stage result=\(attempt?.playbackURL != nil)")
+                    guard let url = attempt?.playbackURL else { return nil }
+                    return Anime4KCandidate(
+                        url: url, source: "lxyy-4k", headers: [:], exactMatch: false)
+                }
+                // 总超时哨兵：两路都卡住时 25 秒收工，不无限等。
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 25_000_000_000)
+                    return nil
+                }
+                var finished = 0
+                for await candidate in group {
+                    finished += 1
+                    if Task.isCancelled { group.cancelAll(); return }
+                    guard let candidate else {
+                        if finished >= 2 {
+                            ladderLog("anime4k none title=\(title) ep=\(episode)")
+                            group.cancelAll()
+                            return
+                        }
+                        continue
+                    }
+                    ladderLog("anime4k candidate source=\(candidate.source) exact=\(candidate.exactMatch) host=\(ladderHost(candidate.url))")
+                    if await self.tryAnime4KCandidate(
+                        candidate, title: title, episode: episode,
+                        part: part, generation: generation)
+                    {
+                        group.cancelAll()
+                        return
+                    }
+                    // 被拒：继续等另一路（finished<2 时还有在跑的）。
+                    if finished >= 2 {
+                        ladderLog("anime4k all rejected title=\(title) ep=\(episode)")
+                        group.cancelAll()
+                        return
+                    }
+                }
             }
         }
     }
 
-    /// 集名严格解析：只认「第N集/第N话/N」形态，PV/特别篇不试 4K。
-    private static func animeEpisodeNumber(_ part: String) -> Int? {
-        var text = part.trimmingCharacters(in: .whitespaces)
-        if text.hasPrefix("第") { text = String(text.dropFirst()) }
-        if text.hasSuffix("集") || text.hasSuffix("话") { text = String(text.dropLast()) }
-        guard !text.isEmpty, text.allSatisfy(\.isNumber) else { return nil }
-        return Int(text)
+    /// 验一个动漫 4K 候选：时长明确不符才拒；验过进菜单 +
+    /// （没手动切过时）自动升档保进度。返回是否已采用。
+    private func tryAnime4KCandidate(
+        _ candidate: Anime4KCandidate, title: String, episode: Int,
+        part: String, generation: Int
+    ) async -> Bool {
+        var currentDuration = 0.0
+        for _ in 0..<6 {
+            currentDuration = await MainActor.run { self.player.duration }
+            if currentDuration > 60 { break }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        let candidateDuration = await Self.playlistDuration(
+            candidate.url, headers: candidate.headers)
+        let ratio: Double? = {
+            guard let candidateDuration, currentDuration > 60 else { return nil }
+            return abs(candidateDuration - currentDuration) / currentDuration
+        }()
+        ladderLog("anime4k duration source=\(candidate.source) cur=\(Int(currentDuration)) cand=\(candidateDuration.map { String(Int($0)) } ?? "nil") ratio=\(ratio.map { String(format: "%.3f", $0) } ?? "nil") exact=\(candidate.exactMatch)")
+        if let ratio, ratio > 0.12 {
+            ladderLog("anime4k reject duration-mismatch source=\(candidate.source) ep=\(episode)")
+            return false
+        }
+        if ratio == nil, !candidate.exactMatch {
+            // 洛雪拿不到可比对时长：可能前缀命中异片，宁可不升，
+            // 落另一路（橘子精确命中不受此限）。
+            ladderLog("anime4k reject duration-unknown source=\(candidate.source) ep=\(episode)")
+            return false
+        }
+        return await MainActor.run {
+            guard !self.isStopped else {
+                ladderLog("anime4k reject guard stopped")
+                return false
+            }
+            guard self.currentPart == part, generation == self.sessionGeneration else {
+                ladderLog("anime4k reject guard part/generation part=\(part) current=\(self.currentPart)")
+                return false
+            }
+            guard !self.isDirectMode else {
+                ladderLog("anime4k reject guard direct-mode")
+                return false
+            }
+            guard (self.selectedQuality?.width ?? 0) < 3840 else {
+                ladderLog("anime4k reject guard already-4k width=\(self.selectedQuality?.width ?? -1)")
+                return false
+            }
+            let item = ResolvedURL(
+                url: candidate.url, name: "4K", type: "hls",
+                bitrate: nil, width: 3840, height: nil,
+                headers: candidate.headers)
+            if !self.resolved.contains(where: { $0.url == candidate.url }) {
+                self.resolved.insert(item, at: 0)
+            }
+            ladderLog("anime4k found source=\(candidate.source) title=\(title) ep=\(episode) host=\(ladderHost(candidate.url))")
+            guard self.manualQualitySwitchPart != part else {
+                ladderLog("anime4k menu-only manual-switch part=\(part)")
+                return true
+            }
+            let position = self.player.currentTime
+            self.selectedQuality = item
+            self.player.load(
+                urlString: candidate.url, startTime: position,
+                headers: candidate.headers)
+            self.refreshCurrentResourceSize()
+            return true
+        }
     }
 
-    /// 橘子 4K-3：标题精确命中（年份能对上优先），该集有 newxfyun 线
-    /// 才解析；解析结果必须是 4K 线本身，不拿蓝光冒充。
-    private func animeJuzi4K(title: String, year: String?, episode: Int) async -> String? {
+    /// 集名解析（放宽形态）：第N集/第N话/第N回/第N期、EP12、E12、
+    /// 12集、纯数字都认；PV/预告/特别篇不试 4K。
+    private static func animeEpisodeNumber(_ part: String) -> Int? {
+        let text = part.trimmingCharacters(in: .whitespaces)
+        if text.contains("PV") || text.contains("预告") || text.contains("特别") {
+            return nil
+        }
+        let patterns = [
+            #"第\s*(\d+)\s*[集话回期]"#,
+            #"(?i)EP\s*(\d+)"#,
+            #"(?i)^E\s*(\d+)$"#,
+            #"^(\d+)\s*[集话回期]$"#,
+            #"^(\d+)$"#,
+        ]
+        for pattern in patterns {
+            if let value = firstMatch(pattern: pattern, in: text),
+               let number = Int(value) {
+                return number
+            }
+        }
+        return nil
+    }
+
+    /// 橘子 4K-3：标题归一化精确命中（同名多条逐条试、同年份
+    /// 优先），该集有 newxfyun 线才 exclusive 解析那条线；
+    /// 探活失败不判死（resolveLine 内只记日志）。
+    private func animeJuzi4K(
+        title: String, year: String?, episode: Int
+    ) async -> Anime4KCandidate? {
         let result = await withTimeout(15) {
             try await JuziSource.search(keyword: title, page: 1)
         }
-        guard let items = result?.items else { return nil }
-        let exact = items.filter { $0.name == title }
+        guard let items = result?.items else {
+            ladderLog("anime4k juzi search nil title=\(title)")
+            return nil
+        }
+        let target = TitleMatch.normalized(title)
+        var exact = items.filter {
+            TitleMatch.normalized($0.name) == target
+                && !TitleMatch.isExcluded($0.name)
+        }
+        if let year, let y = Int(year) {
+            exact.sort { ($0.year == y) && ($1.year != y) }
+        }
+        ladderLog("anime4k juzi exact hits=\(exact.count) title=\(title)")
         guard !exact.isEmpty else { return nil }
-        let picked = exact.first {
-            guard let year, let y = Int(year) else { return false }
-            return $0.year == y
-        } ?? exact[0]
-        guard let detail = try? await JuziSource.detail(dramaId: picked.dramaId),
-              detail.lines(for: episode).contains(where: { $0.source == "newxfyun" }),
-              let resolved = await JuziSource.resolveEpisode(
-                  detail: detail, episode: episode, preferredLine: .line("newxfyun")),
-              resolved.source == "newxfyun", resolved.is4K
-        else { return nil }
-        return resolved.url
+        for picked in exact.prefix(3) {
+            guard let detail = try? await JuziSource.detail(dramaId: picked.dramaId)
+            else {
+                ladderLog("anime4k juzi detail nil drama=\(picked.dramaId)")
+                continue
+            }
+            guard detail.lines(for: episode).contains(where: { $0.source == "newxfyun" })
+            else {
+                ladderLog("anime4k juzi no-4k3-line drama=\(picked.dramaId) ep=\(episode)")
+                continue
+            }
+            if let resolved = await JuziSource.resolveLine(
+                detail: detail, episode: episode, source: "newxfyun"),
+               resolved.is4K
+            {
+                return Anime4KCandidate(
+                    url: resolved.url, source: resolved.source,
+                    headers: resolved.headers, exactMatch: true)
+            }
+            ladderLog("anime4k juzi resolve nil drama=\(picked.dramaId) ep=\(episode)")
+        }
+        return nil
     }
 
-    /// HLS playlist 总时长（EXTINF 求和；master 取第一个子清单）。
-    /// 只拉清单不拉分片，1MB 封顶；拿不到回 nil。
-    private static func playlistDuration(_ urlString: String) async -> Double? {
+    /// 清单总时长：HLS EXTINF 求和（master 取第一个子清单）；
+    /// DASH mpd 解析 mediaPresentationDuration（洛雪 QQ/B站是 mpd，
+    /// 没有 EXTINF，旧版一律拿不到时长把候选拒了）。
+    /// 带解析返回的 headers；mpd 只拉前 1MB（时长属性在头部）。
+    private static func playlistDuration(
+        _ urlString: String, headers: [String: String] = [:]
+    ) async -> Double? {
         var current = urlString
         for _ in 0..<3 {
             guard let url = URL(string: current) else { return nil }
             var request = URLRequest(url: url)
             request.timeoutInterval = 10
+            for (key, value) in headers {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            let isMPD = current.lowercased().contains(".mpd")
+            if isMPD {
+                request.setValue("bytes=0-1048575", forHTTPHeaderField: "Range")
+            }
             guard let (data, _) = try? await URLSession.shared.data(for: request),
-                  data.count <= 1_048_576,
+                  data.count <= 2_097_152,
                   let text = String(data: data, encoding: .utf8)
             else { return nil }
+            if isMPD || text.contains("<MPD") {
+                if let raw = firstMatch(
+                    pattern: #"mediaPresentationDuration="([^"]+)""#, in: text),
+                   let seconds = iso8601Duration(raw)
+                {
+                    return seconds
+                }
+                return nil
+            }
             if text.contains("#EXT-X-STREAM-INF") {
                 guard let line = text.split(separator: "\n").first(where: {
                     !$0.hasPrefix("#") && !$0.trimmingCharacters(in: .whitespaces).isEmpty
@@ -666,6 +1051,25 @@ final class PlayerSession: ObservableObject {
             return total > 0 ? total : nil
         }
         return nil
+    }
+
+    /// ISO8601 时长（PT1H2M3.5S / P1DT2H）→ 秒。
+    private static func iso8601Duration(_ raw: String) -> Double? {
+        var total = 0.0
+        var matched = false
+        for (pattern, factor) in [
+            (#"(\d+(?:\.\d+)?)D"#, 86400.0),
+            (#"(\d+(?:\.\d+)?)H"#, 3600.0),
+            (#"(\d+(?:\.\d+)?)M"#, 60.0),
+            (#"(\d+(?:\.\d+)?)S"#, 1.0),
+        ] {
+            if let value = firstMatch(pattern: pattern, in: raw),
+               let number = Double(value) {
+                total += number * factor
+                matched = true
+            }
+        }
+        return matched && total > 0 ? total : nil
     }
 
     /// 异步算当前在播资源的大小（详情页元信息区显示用），不阻塞起播；
@@ -737,9 +1141,14 @@ final class PlayerSession: ObservableObject {
         else { return }
         failedQualityIds.insert(current.id)
         if preferredQualityName == current.name { preferredQualityName = nil }
+        // 自动回落不清手动标记的旧问题反过来：回落本身不写手动
+        // 偏好（switchQuality manual=false），且清掉手动标记，
+        // 之后重探/迟到的 4K 还能自动升回来。
+        manualQualitySwitchPart = nil
         let remaining = resolved.filter { !failedQualityIds.contains($0.id) }
         guard let next = bestQuality(from: remaining) else { return }
-        Task { await switchQuality(next) }
+        ladderLog("anime fallback from=\(current.name) to=\(next.name) pos=\(String(format: "%.1f", player.currentTime))")
+        Task { await switchQuality(next, manual: false) }
     }
 
     /// 直连换线：当前线路记失败，删掉本集缓存的死地址，重新解析下一条。
@@ -754,46 +1163,83 @@ final class PlayerSession: ObservableObject {
         defer { retryInProgress = false }
         let part = currentPart
         let generation = loadGeneration
-        AppLog.log("[player] retry line failed=\(juziCurrentSource ?? "-") part=\(part) gen=\(generation)")
-        if let resolver = juziEpisodeResolver, let failed = juziCurrentSource,
-           !juziFailedSources.contains(failed) {
+        // 回落保进度：旧版换线从 0 秒重播，看门狗判死 4K 后
+        // 进度全丢。记下当前进度，新线从这里续。
+        let position = player.currentTime
+        let failed = juziCurrentSource
+        AppLog.log("[player] retry line failed=\(failed ?? "-") part=\(part) gen=\(generation) pos=\(String(format: "%.1f", position))")
+        if let failed {
             juziFailedSources.insert(failed)
-            directURLsByPart.removeValue(forKey: currentPart)
-            juziResolvedByPart.removeValue(forKey: currentPart)
-            isResolving = true
-            errorMessage = nil
-            guard let next = await resolver(currentPart, juziFailedSources) else {
-                // 全部试完才报错；切集了就别把旧集的报错盖到新集上。
-                guard currentPart == part, loadGeneration == generation else { return }
-                isResolving = false
-                errorMessage = "该集没有可播的线路，换条线路或稍后重试"
-                return
+            // 失败档从面板移除（重探会带标记重新进面板，不永久排除）；
+            // 手动切的档死了，清手动标记，自动升档重新放行——旧版
+            // 标记残留，之后迟到 4K 全被挡（v1.0.38）。
+            directQualityOptions.removeAll { $0.id == failed }
+            manualQualitySwitchPart = nil
+            directURLsByPart.removeValue(forKey: part)
+            juziResolvedByPart.removeValue(forKey: part)
+        }
+        isResolving = true
+        errorMessage = nil
+        var next: JuziResolved?
+        if let resolver = juziEpisodeResolver {
+            next = await resolver(part, juziFailedSources)
+            if next == nil, juziFailedSources.count > 1,
+               failedResetDoneForPart != part {
+                // 全部 rung 都被失败集合排除时重置一次（只排除刚死
+                // 的那条，其余给新鲜解析机会），防 4K rung 被一次
+                // 判死永久排除；每集只重置一次防换线死循环。
+                failedResetDoneForPart = part
+                let excluding: Set<String> = failed.map { [$0] } ?? []
+                ladderLog("retry reset failed set part=\(part) excluding=\(excluding.sorted().joined(separator: ","))")
+                juziFailedSources = excluding
+                next = await resolver(part, excluding)
             }
-            // 解析回来时集数变了：丢弃旧集的结果，不盖掉新集。
+        }
+        if next == nil {
+            // 解析器没给新线：用面板里已探到的非枪版档兜底。
+            if let option = directQualityOptions.first(where: {
+                !$0.isCam && !juziFailedSources.contains($0.id)
+            }) {
+                ladderLog("retry fallback panel option \(option.id)")
+                next = JuziResolved(
+                    url: option.url, source: option.id,
+                    sourceCN: option.label, is4K: option.label == "4K",
+                    headers: option.headers)
+            }
+        }
+        guard let next else {
             guard currentPart == part, loadGeneration == generation else { return }
-            juziCurrentSource = next.source
-            await MainActor.run { self.onDirectLineChanged?(next) }
-            loadDirectURL(next)
+            isResolving = false
+            errorMessage = "该集没有可播的线路，换条线路或稍后重试"
+            // 没线可播也探一次画质：迟到/重探的 4K 找到后
+            // handleLateCandidate 会直接播起来。
+            triggerQualityRefresh(force: true)
             return
         }
-        // 没有可换的线路：直接报错，不静默。
+        // 解析回来时集数变了：丢弃旧集的结果，不盖掉新集。
         guard currentPart == part, loadGeneration == generation else { return }
-        isResolving = false
-        errorMessage = "该集没有可播的线路，换条线路或稍后重试"
+        juziCurrentSource = next.source
+        onDirectLineChanged?(next)
+        loadDirectURL(next, startTime: position)
+        // 换线后重探画质（4K 可能刚恢复/迟到），不被 loaded 挡。
+        triggerQualityRefresh(force: true)
     }
 
     /// 直连换线后直接播新地址（不走 loadPart，不清失败集合）。
-    private func loadDirectURL(_ line: JuziResolved) {
+    private func loadDirectURL(_ line: JuziResolved, startTime: Double = 0) {
         let urlString = line.url
+        juziFailedSources.remove(line.source)
         juziResolvedByPart[currentPart] = line
         directURLsByPart[currentPart] = urlString
         let item = ResolvedURL(
-            url: urlString, name: line.sourceCN, type: "hls",
-            bitrate: nil, width: nil, height: nil)
+            url: urlString, name: line.qualityLabel, type: "hls",
+            bitrate: nil, width: line.qualityLabel == "4K" ? 3840 : nil,
+            height: nil, headers: line.headers)
         resolved = [item]
         selectedQuality = item
         loadGeneration += 1
-        player.load(urlString: urlString, startTime: 0)
+        ladderLog("loadDirectURL source=\(line.source) label=\(line.qualityLabel) pos=\(String(format: "%.1f", startTime)) host=\(ladderHost(urlString))")
+        player.load(urlString: urlString, startTime: startTime, headers: line.headers)
         refreshCurrentResourceSize()
         isResolving = false
         startDirectWatchdog(generation: loadGeneration, part: currentPart)
@@ -1182,11 +1628,12 @@ struct PlayerView: View {
                     Button("收藏") { Task { await toggleCollect() } }
                     Button("下载本集") { Task { await downloadCurrentPart() } }
                 }
-                // 梯子模式（影视）：更多菜单里也有“画质”入口，点开是画质面板。
-                if session.isDirectMode && session.isQualityLadderMode {
+                // 画质入口：梯子模式（影视含橘子路）或动漫多档时，
+                // 更多菜单里也有，点开是画质面板并强制重探一次。
+                if session.hasQualityEntry {
                     Button("画质") {
                         openPanel = .quality
-                        Task { await session.refreshDirectQualityOptions() }
+                        Task { await session.refreshDirectQualityOptions(force: true) }
                     }
                 }
                 Button("复制标题") {
@@ -1375,7 +1822,8 @@ struct PlayerView: View {
     // MARK: - 竖屏迷你控制层
 
     /// 竖屏：点画面切换显隐；暂停时中央显示大播放键；底部是播放/暂停 + 时间 +
-    /// 进度条 + 画中画 + 投屏 + 全屏。画质与选集在全屏的面板里。
+    /// 进度条 + 画质 + 画中画 + 投屏 + 全屏（v1.0.38 竖屏加画质
+    /// 入口，照现有控制层样式；选集仍在全屏面板里）。
     private var portraitControls: some View {
         ZStack {
             if !player.isPlaying || barsVisible {
@@ -1396,6 +1844,25 @@ struct PlayerView: View {
                     Spacer()
                     HStack(spacing: 4) {
                         PlayerSeekBar(player: player)
+                        if session.hasQualityEntry {
+                            Button {
+                                if openPanel == .quality {
+                                    openPanel = nil
+                                } else {
+                                    openPanel = .quality
+                                    Task {
+                                        await session.refreshDirectQualityOptions(force: true)
+                                    }
+                                }
+                            } label: {
+                                Text(session.selectedQuality?.name ?? "清晰度")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 4)
+                                    .frame(height: 32)
+                            }
+                            .buttonStyle(.plain)
+                        }
                         if player.isPiPSupported {
                             Button {
                                 player.startPiP()
@@ -1429,6 +1896,10 @@ struct PlayerView: View {
                             startPoint: .top, endPoint: .bottom)
                     )
                 }
+            }
+            // 竖屏画质面板（与横屏同一面板）。
+            if openPanel == .quality, barsVisible {
+                panelView(.quality)
             }
         }
     }
@@ -1787,7 +2258,10 @@ struct PlayerView: View {
             return AnyView(
                 centerPanel(
                     title: "清晰度",
-                    options: session.resolved.map(\.name),
+                    options: session.resolved.map {
+                        session.failedQualityIds.contains($0.id)
+                            ? "\($0.name)（失败）" : $0.name
+                    },
                     currentIndex: session.resolved.firstIndex { $0.id == session.selectedQuality?.id } ?? 0
                 ) { index in
                     openPanel = nil
@@ -1845,7 +2319,7 @@ struct PlayerView: View {
                             openPanel = nil
                             Task { await session.switchDirectQuality(option) }
                         } label: {
-                            Text(option.label)
+                            Text(option.isFailed ? "\(option.label)（失败）" : option.label)
                                 .font(.system(size: 15))
                                 .foregroundColor(
                                     option.id == session.juziCurrentSource

@@ -139,9 +139,15 @@ enum CamFilter {
 /// 候选不进自动播放；allowCam=true 只在“只剩枪版”的探查里用。
 enum TitleMatch {
     static func normalized(_ s: String) -> String {
-        s.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: "　", with: "")
+        // 精确匹配前的归一化：去空白/标点/书名号、全半角统一、
+        // 英文小写——《仙逆》与“仙逆”、全角冒号与半角冒号这类
+        // 写法差异不该让精确命中落空（落空就只剩前缀匹配，
+        // 容易命中剧场版/同名异片）。
+        let stripped = s.lowercased().filter { ch in
+            !ch.isWhitespace
+                && !"：:·・-—_《》「」『』()（）[]【】〈〉,.，。!！?？'\"“”‘’/\\|".contains(ch)
+        }
+        return stripped
     }
 
     static func isExcluded(_ name: String) -> Bool {
@@ -1102,7 +1108,10 @@ func raceCandidates(
                 // 旧版到期取消任务，预算外 4K 永远进不了面板。
                 let late = onLate
                 lock.unlock()
-                if let result { late?(result.candidate) }
+                if let result {
+                    ladderLog("late rung source=\(result.candidate.source) label=\(result.candidate.qualityLabel) host=\(ladderHost(result.candidate.url)) onLate=\(late != nil)")
+                    late?(result.candidate)
+                }
                 return
             }
             if let idx = pendingRanks.firstIndex(of: jobRank) {
@@ -1158,7 +1167,7 @@ func raceCandidates(
                 let result = await job.operation()
                 let elapsed = String(format: "%.1f", Date().timeIntervalSince(started))
                 if let result {
-                    ladderLog("rung \(job.name) ok \(elapsed)s host=\(ladderHost(result.candidate.url))")
+                    ladderLog("rung \(job.name) ok \(elapsed)s source=\(result.candidate.source) label=\(result.candidate.qualityLabel) host=\(ladderHost(result.candidate.url))")
                 } else {
                     ladderLog("rung \(job.name) nil \(elapsed)s")
                 }
@@ -1211,16 +1220,21 @@ func collectCandidates(
         }
         func complete(_ result: JuziResolved?) {
             lock.lock()
+            let wasFinished = finished
             pending -= 1
-            if let result { found.append(result) }
+            if let result, !wasFinished { found.append(result) }
             let notify = onFound
             lock.unlock()
-            if let result { notify?(result) }
+            if let result {
+                ladderLog("collect \(wasFinished ? "late" : "found") source=\(result.source) label=\(result.qualityLabel) host=\(ladderHost(result.url))")
+                notify?(result)
+            }
             lock.lock()
-            let payload = pending <= 0 ? finishLocked() : nil
+            let payload = (!wasFinished && pending <= 0) ? finishLocked() : nil
+            let keepRunning = onFound != nil
             lock.unlock()
             if let payload {
-                payload.2.forEach { $0.cancel() }
+                if !keepRunning { payload.2.forEach { $0.cancel() } }
                 payload.3?.cancel()
                 payload.0?.resume(returning: payload.1)
             }
@@ -1228,9 +1242,12 @@ func collectCandidates(
         func expire() {
             lock.lock()
             let payload = finishLocked()
+            let keepRunning = onFound != nil
             lock.unlock()
             if let payload {
-                payload.2.forEach { $0.cancel() }
+                // 有 onFound 时到期不取消慢 rung：迟到的 4K 还要
+                // 进面板/自动升档，取消了就永远不显示（v1.0.38）。
+                if !keepRunning { payload.2.forEach { $0.cancel() } }
                 payload.0?.resume(returning: payload.1)
             }
         }
@@ -1259,7 +1276,7 @@ func collectCandidates(
         let alreadyFinished = box.finished
         box.lock.unlock()
         if alreadyFinished {
-            tasks.forEach { $0.cancel() }
+            if onFound == nil { tasks.forEach { $0.cancel() } }
             timer.cancel()
         }
     }
@@ -1286,20 +1303,31 @@ enum QualityLadder {
     static func cmsOtherID(_ sourceID: String) -> String { "cms-" + sourceID }
 
     /// 梯子排名：越小画质越高。竞速时按它决定等不等慢 rung。
+    /// 橘子默认路的线也排进来（4K-3 与梯子 4K 同档、蓝光 1080P 档），
+    /// 迟到升档/面板排序共用同一把尺。
     static func rank(of source: String) -> Int {
         switch source {
         case lxyyID: return 0
         case dduoID: return 1
         case dduoCO4KID: return 2
+        case "newxfyun": return 3
         case hhkanAppID: return 3
         case hhkanID: return 4
         case lxyy789ID: return 5
         case cmsDirectID: return 6
+        case "vod_1080": return 6
         case parse937ID: return 8
         case qilinID: return 9
         case kankanyaID: return 10
-        default: return source.hasPrefix("cms-") ? 7 : 9
+        default: return source.hasPrefix("cms-") ? 7 : 7
         }
+    }
+
+    /// 4K rung 集合：播失败后不永久排除——面板探查允许重探
+    /// （新解析的地址可能已恢复），只是不自动升回刚死的那条。
+    static func is4KRung(_ source: String) -> Bool {
+        [lxyyID, dduoID, dduoCO4KID, hhkanAppID, hhkanID, "newxfyun"]
+            .contains(source)
     }
 
     /// 高画质 rung 竞速任务组（洛雪4K/789 同站串行在一个任务里，
@@ -1385,7 +1413,7 @@ enum QualityLadder {
     }
 
     /// 下一个候选（竞速版，v1.0.31）：
-    /// - 有已知 CMS 直链时：高画质 rung 并行竞速 7 秒（换线重试 5 秒），
+    /// - 有已知 CMS 直链时：高画质 rung 并行竞速 10 秒（换线重试 5 秒），
     ///   预算内拿到最高画质就播它，拿不到立刻播直链——不再串行
     ///   等每条 rung 的 20–35 秒超时（最坏两分多钟黑屏转圈）。
     /// - 没有直链（直链已播失败/枪版跳过）时：高画质 + 其他 CMS 源 +
@@ -1411,7 +1439,9 @@ enum QualityLadder {
         ladderLog("next title=\(title) part=\(partIndex) excluding=\(excluding.sorted().joined(separator: ",")) direct=\(direct != nil)")
 
         if let direct {
-            let budget: Double = excluding.isEmpty ? 7 : 5
+            // 有直链竞速预算 10 秒（v1.0.38：洛雪热解析 8–9.8 秒，
+            // 7 秒预算结构性出不来；起播仍不阻塞，预算外迟到升档）。
+            let budget: Double = excluding.isEmpty ? 10 : 5
             let jobs = highQualityJobs(
                 title: title, year: year, partIndex: partIndex,
                 excluding: excluding, allowCam: allowCam, allowSliderPrompt: false)
@@ -1494,7 +1524,7 @@ enum QualityLadder {
                 return nil
             }))
         }
-        let winner = await raceCandidates(deadline: 12, jobs: parseJobs)
+        let winner = await raceCandidates(deadline: 12, jobs: parseJobs, onLate: onLateCandidate)
         ladderLog(winner.map { "winner \($0.source) host=\(ladderHost($0.url))" } ?? "no candidate")
         return winner
     }
@@ -1616,12 +1646,53 @@ enum QualityLadder {
     }
 
     /// Juzi 路（默认路）的前置 4K：线路选“自动”时先竞速高画质 rung
-    ///（7 秒预算），没有再走 Juzi 自己的线路（含 4K-3）；
+    ///（10 秒预算），没有再走 Juzi 自己的线路（含 4K-3）；
     /// 手动选了线的尊重用户选择。撞滑块不弹页挡播放（有 Juzi 线落回）。
-    static func lxyyCandidate(title: String, year: String?, partIndex: Int) async -> JuziResolved? {
+    /// onLate 必须传：预算外迟到的 4K 进面板/自动升档，旧版没传
+    /// 直接取消丢弃，橘子默认路永远等不到迟到 4K（v1.0.38 修）。
+    static func lxyyCandidate(
+        title: String, year: String?, partIndex: Int,
+        excluding: Set<String> = [],
+        onLate: ((JuziResolved) -> Void)? = nil
+    ) async -> JuziResolved? {
+        var excluded = excluding
+        excluded.insert(lxyy789ID)
         let jobs = highQualityJobs(
             title: title, year: year, partIndex: partIndex,
-            excluding: [lxyy789ID], allowCam: false, allowSliderPrompt: false)
-        return await raceCandidates(deadline: 7, jobs: jobs)
+            excluding: excluded, allowCam: false, allowSliderPrompt: false)
+        ladderLog("lxyyCandidate title=\(title) part=\(partIndex) excluding=\(excluded.sorted().joined(separator: ",")) onLate=\(onLate != nil)")
+        return await raceCandidates(deadline: 10, jobs: jobs, onLate: onLate)
+    }
+
+    /// 橘子默认路画质面板探查：梯子高画质 rung 与橘子自家线路
+    /// 并行解析，逐档 onFound 发布（迟到也发）；返回已收集到的。
+    /// 手动选线时不探梯子（尊重用户选择），只列橘子线路。
+    static func juziAllCandidates(
+        detail: JuziDetail, episode: Int,
+        title: String, year: String?, partIndex: Int,
+        choice: JuziLineChoice, excluding: Set<String>,
+        onFound: ((JuziResolved) -> Void)? = nil
+    ) async -> [JuziResolved] {
+        ladderLog("juziAllCandidates title=\(title) ep=\(episode) excluding=\(excluding.sorted().joined(separator: ","))")
+        async let ladderCollected: [JuziResolved] = {
+            guard choice == .auto else { return [] }
+            var excluded = excluding
+            excluded.insert(lxyy789ID)
+            let jobs = highQualityJobs(
+                title: title, year: year, partIndex: partIndex,
+                excluding: excluded, allowCam: false, allowSliderPrompt: false
+            ).map { job in
+                { await job.operation()?.candidate }
+            }
+            return await collectCandidates(deadline: 40, jobs: jobs, onFound: onFound)
+        }()
+        let juziCandidates = await JuziSource.resolveEpisodeCandidates(
+            detail: detail, episode: episode,
+            preferredLine: choice, excluding: excluding)
+        for candidate in juziCandidates { onFound?(candidate) }
+        var ordered = juziCandidates + (await ladderCollected)
+        ordered.sort { rank(of: $0.source) < rank(of: $1.source) }
+        ladderLog("juziAllCandidates done \(ordered.map(\.source).joined(separator: ","))")
+        return ordered
     }
 }

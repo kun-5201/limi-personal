@@ -916,13 +916,15 @@ enum JuziSource {
     /// 让 VLC 试；真播不起来有 10 秒看门狗 + retryDirectLine 换线，
     /// 全部试完才报“没有可播的线路”。只有一条 http 直链都解析不
     /// 出来时才回 nil。
-    static func resolveEpisode(
+    /// 某集全部线路并行解析出的候选（按线路优先级排，枪版不进）。
+    /// 只解析不探活：画质面板列档、resolveEpisode 选线都用它。
+    static func resolveEpisodeCandidates(
         detail: JuziDetail, episode: Int,
         preferredLine: JuziLineChoice = .auto,
         excluding: Set<String> = []
-    ) async -> JuziResolved? {
+    ) async -> [JuziResolved] {
         let lines = detail.videos.filter { $0.episode == episode }
-        guard !lines.isEmpty else { return nil }
+        guard !lines.isEmpty else { return [] }
         var order = preferredLineOrder
         if case let .line(source) = preferredLine {
             order.removeAll { $0 == source }
@@ -945,45 +947,111 @@ enum JuziSource {
             else { return nil }
             return (rank, line)
         }
-        var collected: [(rank: Int, line: JuziLineVideo, parsed: JuziParsed)] = []
-        await withTaskGroup(
-            of: (Int, JuziLineVideo, JuziParsed)?.self
-        ) { group in
+        var collected: [(rank: Int, resolved: JuziResolved)] = []
+        await withTaskGroup(of: (Int, JuziResolved)?.self) { group in
             for (rank, line) in wanted {
                 group.addTask {
                     guard let parsed = try? await parse(source: line.source, path: line.path),
                         parsed.playURL.hasPrefix("http://")
                             || parsed.playURL.hasPrefix("https://")
-                    else { return nil }
-                    return (rank, line, parsed)
+                    else {
+                        ladderLog("juzi candidate \(line.source) parse nil")
+                        return nil
+                    }
+                    ladderLog("juzi candidate \(line.source) label=\(line.sourceCN) host=\(ladderHost(parsed.playURL))")
+                    return (rank, JuziResolved(
+                        url: parsed.playURL,
+                        source: line.source,
+                        sourceCN: line.sourceCN,
+                        is4K: line.source == "newxfyun",
+                        headers: parsed.headers))
                 }
             }
             for await item in group {
                 if let item { collected.append(item) }
             }
         }
-        let candidates: [(line: JuziLineVideo, parsed: JuziParsed)] = collected
-            .sorted { $0.rank < $1.rank }
-            .map { ($0.line, $0.parsed) }
-        guard !candidates.isEmpty else { return nil }
-        // 探活通过的优先播。
-        for (line, parsed) in candidates {
-            if await probeURL(parsed.playURL, headers: parsed.headers) {
-                return JuziResolved(
-                    url: parsed.playURL,
-                    source: line.source,
-                    sourceCN: line.sourceCN,
-                    is4K: line.source == "newxfyun")
-            }
+        let candidates = collected.sorted { $0.rank < $1.rank }.map { $0.resolved }
+        ladderLog("juzi candidates ep=\(episode) count=\(candidates.count) sources=\(candidates.map(\.source).joined(separator: ","))")
+        return candidates
+    }
+
+    /// 只解析指定一条线（动漫 4K 升档 exclusive 用）：不解析其他线、
+    /// 不被其他线的探活结果挤掉；探活只记日志不判死——CDN 按 IP
+    /// 拦探活是常态（见 resolveEpisode 注释），解析出直链就交出去，
+    /// 真播不了有看门狗/回落兜底。旧版动漫升档走 resolveEpisode
+    /// 全线解析+探活，1080 线探活先过就把已解析的 4K 吞了。
+    static func resolveLine(
+        detail: JuziDetail, episode: Int, source: String
+    ) async -> JuziResolved? {
+        guard let line = detail.videos.first(where: {
+            $0.episode == episode && $0.source == source
+        }) else {
+            ladderLog("juzi line \(source) ep=\(episode) not in detail")
+            return nil
         }
-        // 全灭也别判死：把第一条候选直接交出去让 VLC 试，
-        // 看门狗 + 换线会兜底（见上面注释，《王国》就是这么播起来的）。
-        let (line, parsed) = candidates[0]
+        guard let parsed = try? await parse(source: line.source, path: line.path),
+            parsed.playURL.hasPrefix("http://") || parsed.playURL.hasPrefix("https://")
+        else {
+            ladderLog("juzi line \(source) ep=\(episode) parse nil")
+            return nil
+        }
+        let alive = await probeURL(parsed.playURL, headers: parsed.headers)
+        ladderLog("juzi line \(source) ep=\(episode) probe=\(alive) host=\(ladderHost(parsed.playURL))")
         return JuziResolved(
             url: parsed.playURL,
             source: line.source,
             sourceCN: line.sourceCN,
-            is4K: line.source == "newxfyun")
+            is4K: line.source == "newxfyun",
+            headers: parsed.headers)
+    }
+
+    static func resolveEpisode(
+        detail: JuziDetail, episode: Int,
+        preferredLine: JuziLineChoice = .auto,
+        excluding: Set<String> = []
+    ) async -> JuziResolved? {
+        let candidates = await resolveEpisodeCandidates(
+            detail: detail, episode: episode,
+            preferredLine: preferredLine, excluding: excluding)
+        guard let top = candidates.first else { return nil }
+        // 最高优先级候选是 4K 线（或用户手动选的线）：直接播它，
+        // 探活失败也不让位给探活通过的 1080 线——探活会被 CDN
+        // 按 IP 误杀（《王国》教训），旧版“探活通过优先”就是
+        // 1080 探活成功把已解析出的 4K 吞掉、4K 不显示的根因之一。
+        // 真播不起来有看门狗 + retryDirectLine 带着失败集合换线。
+        if top.is4K {
+            ladderLog("juzi pick 4k line \(top.source) ep=\(episode) (probe not gating)")
+            return top
+        }
+        if case .line = preferredLine {
+            ladderLog("juzi pick manual line \(top.source) ep=\(episode)")
+            return top
+        }
+        // 其余情况：并行探活，探活通过里优先级最高的先播；
+        // 全灭也别判死，把第一条候选交出去让 VLC 试。
+        let probeResults = await withTimeout(10) { () async -> [String: Bool] in
+            var results: [String: Bool] = [:]
+            await withTaskGroup(of: (String, Bool).self) { group in
+                for candidate in candidates {
+                    group.addTask {
+                        (candidate.source,
+                         await probeURL(candidate.url, headers: candidate.headers))
+                    }
+                }
+                for await (source, alive) in group {
+                    results[source] = alive
+                }
+            }
+            return results
+        } ?? [:]
+        for candidate in candidates {
+            let alive = probeResults[candidate.source] ?? false
+            ladderLog("juzi probe \(candidate.source) alive=\(alive)")
+            if alive { return candidate }
+        }
+        ladderLog("juzi probe all dead, fallback top \(top.source)")
+        return top
     }
 
     /// 用缓存的详情（没有就先拉详情）解析某集；详情页切集、重播时调。
@@ -1094,6 +1162,19 @@ struct JuziResolved {
     /// 是否 4K 线：只有 newxfyun（4K-3）第 1 集实测过 3840x1632，
     /// 其他集未验证；这里只标记线路身份，不宣称每集都是 4K。
     let is4K: Bool
+    /// 解析返回的请求头（Referer/User-Agent 等）：播直链、拉清单
+    /// 算时长时要带上，丢了会被 CDN 拒（v1.0.38 前解析完就扔了）。
+    var headers: [String: String] = [:]
+
+    /// 画质档位名（面板/自动升档判断用）：4K 线与梯子 4K rung 是
+    /// “4K”，梯子已标好的档名原样，其余橘子线路按 1080P 档列。
+    var qualityLabel: String {
+        if is4K || sourceCN == "4K" { return "4K" }
+        if sourceCN == "1080P" || sourceCN == "720P" || sourceCN == "枪版" {
+            return sourceCN
+        }
+        return "1080P"
+    }
 
     /// 界面显示的线路名：不带来源字样（“自建4K-3”→“4K-3”，
     /// “NN蓝光”→“蓝光”，其余线路名按服务端原样显示）。
