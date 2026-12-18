@@ -134,6 +134,8 @@ final class PlayerSession: ObservableObject {
         ladderSourceID = video.source?.id
         qualityOptionsTask?.cancel()
         qualityOptionsTask = nil
+        anime4KTask?.cancel()
+        anime4KTask = nil
         qualityOptionsLoadedForPart = nil
         manualQualitySwitchPart = nil
         onlyCamAvailable = false
@@ -489,6 +491,12 @@ final class PlayerSession: ObservableObject {
             selectedQuality = chosen
             player.load(urlString: chosen.url, startTime: resumeFrom)
             refreshCurrentResourceSize()
+            // 动漫共和国只有单档 1080P（2026-12-18 实测《仙逆》《完美世界》
+            // 首集/最新集均 1920 宽）：起播不阻塞，后台试 4K 线，拿到自动
+            // 升档（保进度），拿不到就继续播 1080P。已是 4K 档不试。
+            if !chosen.name.localizedCaseInsensitiveContains("4K") {
+                startAnime4KUpgrade(part: part, generation: generation)
+            }
             startProgressReporting()
             saveLocalHistory()
             // 弹幕：先拉 0–600 秒窗口，播到接近末尾时再拉下一段（tick 里判断）。
@@ -524,10 +532,140 @@ final class PlayerSession: ObservableObject {
     func switchQuality(_ item: ResolvedURL) async {
         guard selectedQuality?.id != item.id else { return }
         let position = player.currentTime
+        manualQualitySwitchPart = currentPart
         preferredQualityName = item.name
         selectedQuality = item
         player.load(urlString: item.url, startTime: position)
         refreshCurrentResourceSize()
+    }
+
+    // MARK: - 动漫 4K 升档（v1.0.34）
+
+    private var anime4KTask: Task<Void, Never>?
+
+    /// 动漫点播后后台试 4K：橘子自建4K-3 先（2026-12-18 实测《仙逆》
+    /// 《完美世界》首集/最新集均 3840 宽 HEVC，解析约 1.5 秒），没有再试
+    /// 洛雪 QQ 4K（同日实测 3840 宽，搜索+详情+解析约 12 秒）。
+    /// 集号对齐双保险：橘子只认标题精确命中 + 该集有 4K-3 线；两路都用
+    /// playlist 总时长和当前集时长比对（差 >12% 判错集，宁可不升档
+    /// 也不能播错集——洛雪《斗破苍穹》会前缀命中剧场版单集）。
+    /// 用户手动切过画质的集只把 4K 档加进画质菜单、不自动升。
+    private func startAnime4KUpgrade(part: String, generation: Int) {
+        anime4KTask?.cancel()
+        let title = video.name
+        let year = video.year
+        anime4KTask = Task { [weak self] in
+            guard let self, let episode = Self.animeEpisodeNumber(part) else { return }
+            var candidate: (url: String, label: String)?
+            if let juzi = await self.animeJuzi4K(title: title, year: year, episode: episode) {
+                candidate = (juzi, "4K")
+            } else if let attempt = await LxyySource.resolve4K(
+                title: title, year: year, partIndex: episode - 1,
+                allowCam: false, allowSliderPrompt: false),
+                let url = attempt.playbackURL
+            {
+                candidate = (url, "4K")
+            }
+            guard let candidate, !Task.isCancelled else {
+                ladderLog("anime4k none title=\(title) ep=\(episode)")
+                return
+            }
+            // 时长比对防错集：当前集时长还没出来就等几秒；候选时长
+            // 拿不到时橘子精确命中可放行，洛雪不行（上面 candidate
+            // 来源不区分，这里统一要求时长可比对才升，保守）。
+            var currentDuration = 0.0
+            for _ in 0..<10 {
+                currentDuration = await MainActor.run { self.player.duration }
+                if currentDuration > 60 { break }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            guard let candidateDuration = await Self.playlistDuration(candidate.url),
+                  currentDuration > 60,
+                  abs(candidateDuration - currentDuration) / currentDuration <= 0.12
+            else {
+                ladderLog("anime4k reject duration title=\(title) ep=\(episode) cur=\(Int(currentDuration))")
+                return
+            }
+            await MainActor.run {
+                guard !self.isStopped, self.currentPart == part,
+                      generation == self.sessionGeneration, !self.isDirectMode,
+                      self.selectedQuality?.name.localizedCaseInsensitiveContains("4K") != true
+                else { return }
+                let item = ResolvedURL(
+                    url: candidate.url, name: candidate.label, type: "hls",
+                    bitrate: nil, width: 3840, height: nil)
+                if !self.resolved.contains(where: { $0.url == candidate.url }) {
+                    self.resolved.insert(item, at: 0)
+                }
+                ladderLog("anime4k found title=\(title) ep=\(episode) host=\(ladderHost(candidate.url))")
+                guard self.manualQualitySwitchPart != part else { return }
+                let position = self.player.currentTime
+                self.selectedQuality = item
+                self.player.load(urlString: candidate.url, startTime: position)
+                self.refreshCurrentResourceSize()
+            }
+        }
+    }
+
+    /// 集名严格解析：只认「第N集/第N话/N」形态，PV/特别篇不试 4K。
+    private static func animeEpisodeNumber(_ part: String) -> Int? {
+        var text = part.trimmingCharacters(in: .whitespaces)
+        if text.hasPrefix("第") { text = String(text.dropFirst()) }
+        if text.hasSuffix("集") || text.hasSuffix("话") { text = String(text.dropLast()) }
+        guard !text.isEmpty, text.allSatisfy(\.isNumber) else { return nil }
+        return Int(text)
+    }
+
+    /// 橘子 4K-3：标题精确命中（年份能对上优先），该集有 newxfyun 线
+    /// 才解析；解析结果必须是 4K 线本身，不拿蓝光冒充。
+    private func animeJuzi4K(title: String, year: String?, episode: Int) async -> String? {
+        let result = await withTimeout(15) {
+            try await JuziSource.search(keyword: title, page: 1)
+        }
+        guard let items = result?.items else { return nil }
+        let exact = items.filter { $0.name == title }
+        guard !exact.isEmpty else { return nil }
+        let picked = exact.first {
+            guard let year, let y = Int(year) else { return false }
+            return $0.year == y
+        } ?? exact[0]
+        guard let detail = try? await JuziSource.detail(dramaId: picked.dramaId),
+              detail.lines(for: episode).contains(where: { $0.source == "newxfyun" }),
+              let resolved = await JuziSource.resolveEpisode(
+                  detail: detail, episode: episode, preferredLine: .line("newxfyun")),
+              resolved.source == "newxfyun", resolved.is4K
+        else { return nil }
+        return resolved.url
+    }
+
+    /// HLS playlist 总时长（EXTINF 求和；master 取第一个子清单）。
+    /// 只拉清单不拉分片，1MB 封顶；拿不到回 nil。
+    private static func playlistDuration(_ urlString: String) async -> Double? {
+        var current = urlString
+        for _ in 0..<3 {
+            guard let url = URL(string: current) else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            guard let (data, _) = try? await URLSession.shared.data(for: request),
+                  data.count <= 1_048_576,
+                  let text = String(data: data, encoding: .utf8)
+            else { return nil }
+            if text.contains("#EXT-X-STREAM-INF") {
+                guard let line = text.split(separator: "\n").first(where: {
+                    !$0.hasPrefix("#") && !$0.trimmingCharacters(in: .whitespaces).isEmpty
+                }) else { return nil }
+                let child = line.trimmingCharacters(in: .whitespaces)
+                current = URL(string: child, relativeTo: url)?.absoluteString ?? child
+                continue
+            }
+            var total = 0.0
+            for line in text.split(separator: "\n") where line.hasPrefix("#EXTINF:") {
+                let value = line.dropFirst("#EXTINF:".count).split(separator: ",").first
+                total += Double(value ?? "") ?? 0
+            }
+            return total > 0 ? total : nil
+        }
+        return nil
     }
 
     /// 异步算当前在播资源的大小（详情页元信息区显示用），不阻塞起播；
@@ -831,6 +969,8 @@ final class PlayerSession: ObservableObject {
         loadGeneration += 1
         qualityOptionsTask?.cancel()
         qualityOptionsTask = nil
+        anime4KTask?.cancel()
+        anime4KTask = nil
         // 直连：退出时把最后进度落进本机历史（定时器 30 秒一记，
         // 刚播几秒就退出的话，退出这一记才有时间点）。
         if isDirectMode {
